@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B on Neuron (experimental)
 
 The target is a local BF16 copy of Qwen/Qwen4-35B-A3B. The CPU tests use a miniature checkpoint.
-The full checkpoint, SGLang launch and Trainium compilation still need hardware validation.
+Four-layer Trn3 graphs compile on CPU. The full checkpoint, SGLang launch and hardware execution remain unverified.
 
 ## CPU checks
 
@@ -15,6 +15,39 @@ OMP_NUM_THREADS=1 python -m pytest -q tools/qwen4
 The tests compare logits with Transformers, exercise graph capture with the PyTorch AOT eager backend,
 simulate TP2 and TP8 reductions, and check the final token after 2,048 tokens of chunked prefill.
 The CUDA check runs only when a GPU is available.
+
+## Compile for Trn3 without hardware
+
+Run from the checkout root with the Neuron SDK 2.34.1 versions of torch-neuronx, neuronx-cc,
+NKI and the runtime libraries. The scripts use Python 3.14, PyTorch 2.14 and safetensors.
+They set device-free mode before importing TorchNeuron. They need neither a checkpoint nor SGLang.
+
+```bash
+python tools/kernels/qwen4_decode_compile.py --layers 4 --tp 8 --context 2048
+python tools/kernels/qwen4_prefill_compile.py --layers 4 --tp 8 --context 2048 --tokens 128
+```
+
+For Podman, run either script inside the matching serving image with the repository mounted.
+For example, the following writes only the compiler cache to the mounted build directory.
+
+```bash
+mkdir -p build/qwen4-neff
+podman run --rm -v "$PWD:/work/qwen4:ro" -v "$PWD/build/qwen4-neff:/cache:rw" \
+  -w /work/qwen4 --entrypoint python \
+  public.ecr.aws/neuron/pytorch-inference-sglang-neuron:0.2.0-neuronx-py314-sdk2.34.1-ubuntu26.04 \
+  tools/kernels/qwen4_decode_compile.py --cache-root /cache
+```
+
+Both tools compile the BF16 model through the local LM head with a fake process group for rank zero.
+The TP reductions are part of the compiled program. No communication, sampling or inference runs.
+The first four layers include PLE, three GDN blocks and one attention block.
+Use `--config /path/to/config.json` to supply local dimensions, or `--layers 40` for the full depth.
+Add `--dry-run` to check shapes and per-rank parameter size on CPU PyTorch without the SDK.
+A dry run produces no NEFF.
+
+The final JSON line reports the target, elapsed compilation time including graph capture, cache key,
+executable size and matching NEFF paths under `build/qwen4-neff` or `--cache-root`. Repeated calls
+can use the cache. The serving graph also includes a sampler and may require its own compilation.
 
 ## First Trn3 run
 

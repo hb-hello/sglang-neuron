@@ -19,6 +19,11 @@ from .ngram_device import (
 def reduce_shards(group, x):
     if group is None:
         return x
+    if isinstance(group, torch.distributed.ProcessGroup):
+        # Standalone compilation uses a single fake process with a real TP mesh.
+        from torch.distributed._functional_collectives import all_reduce as reduce_pg
+
+        return reduce_pg(x, "sum", group)
     from sglang_neuron.parallel.collectives import all_reduce
 
     return all_reduce(group, x)

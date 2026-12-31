@@ -34,6 +34,9 @@ class Graph(Qwen4):
             else 0
         )
         Checkpoint(checkpoint_path).load(self, rank, device)
+        self.allocate_state()
+
+    def allocate_state(self):
         context, layers = self.initial_state()
         self.register_buffer("history", context, persistent=False)
         for layer, (a, b, ple) in zip(self.layers, layers):

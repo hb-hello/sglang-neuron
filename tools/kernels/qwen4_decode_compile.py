@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compile the Qwen4 decode graph for Trn3 without a device."""
+
+from qwen4_compile import main
+
+if __name__ == "__main__":
+    raise SystemExit(main("decode"))
