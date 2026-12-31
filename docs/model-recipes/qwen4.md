@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B on Neuron (experimental)
 
-The target is a local BF16 copy of Qwen/Qwen4-35B-A3B. The CPU tests use a miniature checkpoint.
-Four-layer Trn3 graphs compile on CPU. The full checkpoint, SGLang launch and hardware execution remain unverified.
+The target is a local BF16 copy of Qwen/Qwen4-35B-A3B. The offline unit tests use a miniature checkpoint.
+Four-layer Trn3 graphs compile on CPU. Full-model serving and hardware execution remain unverified.
 
 ## CPU checks
 
@@ -14,7 +14,78 @@ OMP_NUM_THREADS=1 python -m pytest -q tools/qwen4
 
 The tests compare logits with Transformers, exercise graph capture with the PyTorch AOT eager backend,
 simulate TP2 and TP8 reductions, and check the final token after 2,048 tokens of chunked prefill.
+State tests also compare one-shot, arbitrary chunk and single-token execution, check padding against
+unpadded resident state, and replay a request after another prompt. They exercise the boundaries
+around 64, 128 and 2,048 tokens and reject invalid launch and model settings.
 The CUDA check runs only when a GPU is available.
+
+### Check real checkpoint metadata and selected weights
+
+Run these optional checks from the repository root. The first run reads pinned public Hugging Face
+revisions using byte ranges. Both commands accept `--cache DIR` (default `build/qwen4-checkpoints`)
+and `--offline` to require cached data. The cache is private to these tools and cannot serve as a model directory.
+
+```bash
+export OMP_NUM_THREADS=1
+for precision in bf16 fp8; do
+    python -m tools.qwen4.check_checkpoint --precision "$precision"
+    python -m tools.qwen4.check_components --precision "$precision" --tp 8
+done
+```
+
+- `check_checkpoint` checks config against the compiler defaults, the complete index against all
+  33 shard headers, tensor byte spans, remote file lengths and total payload size. It reads the three
+  PLE hash buffers and, for FP8, the scalar PLE scale. It checks expert block scale shapes and
+  exercises weight assembly on the meta device at every rank of TP1 and TP8. Vision, MTP and the
+  short-context indexer weights are excluded from assembly. Header validation cannot detect corruption
+  inside unread tensor data.
+- `check_components` runs TP1 or TP8 with synthetic hidden states and real weights in FP32 on CPU.
+  Use `--components gdn attention moe` to select a subset. Layer 0 GDN and layer 3 attention each
+  compare a 129-token prefill and a 63 + 65 + 1 split against Transformers. The MoE check uses
+  the Transformers router to select eight layer 0 experts for one input, then compares their summed
+  TP outputs with Transformers. It omits the shared expert. The two precision runs together cache
+  about 330 MiB.
+- `python -m tools.qwen4.fetch_tensors` caches the index and headers. Optional positional arguments
+  are complete tensor names. Each range is limited to 64 MiB.
+
+The FP8 checks simulate dequantized shapes and unpack sampled FP8 experts using their 128 × 128
+block scales. Production inference still requires BF16. Hardware execution and full-model accuracy
+need separate verification.
+
+### Check a complete BF16 layer and PLE on CPU
+
+These TP1 checks use the same cache and support `--offline` after the first run.
+
+```bash
+OMP_NUM_THREADS=1 python -m tools.qwen4.check_ple
+OMP_NUM_THREADS=1 python -m tools.qwen4.check_layer
+```
+
+The PLE check compares layer 1 hash IDs and the output after lookup, gating and convolution.
+It loads 64 distinct embedding rows on demand, with an EOS inside a chunk and a final decode step.
+The layer check reads all layer 0 weights including 256 routed experts (about 1.6 GiB on disk).
+It runs on real embedding rows in FP32 and shares the weight storage between implementations.
+It compares both hyper-connection mixers, GDN, MoE and final residual streams against a single
+Transformers forward pass. The candidate runs seven prefill tokens and one decode token.
+
+### Check the SGLang CPU server
+
+Generate the miniature BF16 fixture once with the CPU Transformers environment. Choose a new directory.
+
+```bash
+OMP_NUM_THREADS=1 python -m tools.qwen4.cpu_fixture build/qwen4-http
+```
+
+From the same checkout in the SGLang 43881a7 serving environment with this plugin installed, run
+
+```bash
+python -m tools.qwen4.check_http build/qwen4-http
+```
+
+The tool launches a TP1 CPU server on an ephemeral loopback port, waits for health, compares
+four greedy token IDs per request with the fixture and stops the server. The three prompts include
+a 131-token input that crosses the 128-token prefill boundary. It repeats the first request after
+the other two. Token IDs bypass the tokenizer. Set `--startup-timeout` in seconds for slow hosts.
 
 ## Compile for Trn3 without hardware
 
