@@ -23,11 +23,18 @@ class Qwen4MoeForConditionalGeneration(ModelHost):
     name = "Qwen4-35B-A3B"
     segmented_prefill = False
     prefill_ladder = False
+    # The graph runs all attention, linear attention and gathers itself. Without this SGLang
+    # wraps the platform's backend in its own linear-attention backend and decode fails.
+    runs_no_sglang_attention = True
 
     def __init__(self, config, quant_config=None, prefix="", **kwargs):
         text = copy.copy(getattr(config, "text_config", config))
         text._name_or_path = getattr(config, "_name_or_path", "") or text._name_or_path
         text.architectures = config.architectures
+        # prepare_checkpoint.py hides these fields from SGLang's pool selection.
+        for key, value in list(vars(text).items()):
+            if key.startswith(("neuron_ple_", "neuron_indexer_")):
+                setattr(text, key.removeprefix("neuron_"), value)
         if getattr(config, "quantization_config", None) or getattr(
             text, "quantization_config", None
         ):
@@ -75,6 +82,13 @@ class Qwen4MoeForConditionalGeneration(ModelHost):
             raise ValueError(
                 "Qwen4 needs a positive prefill chunk no larger than the context"
             )
+
+    def configure_kv_cache(self, configurator, *, pre_model_load_memory):
+        from .kv_pool import configure_kv_cache
+
+        return configure_kv_cache(
+            configurator, pre_model_load_memory=pre_model_load_memory
+        )
 
     def build_graph(self, phase, config):
         # Use one module so the two compiled shapes bind the same state and weights.

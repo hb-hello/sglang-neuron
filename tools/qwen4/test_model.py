@@ -192,7 +192,7 @@ def test_checkpoint_view(tmp_path):
     config = {
         "model_type": "qwen4_moe",
         "architectures": ["Qwen4MoeForConditionalGeneration"],
-        "text_config": {"num_experts": 256},
+        "text_config": {"num_experts": 256, "ple_layer_ids":[2], "indexer_n_heads":4, "indexer_budget":2048},
         "vision_config": {"model_type": "qwen4_moe"},
     }
     (source / "config.json").write_text(json.dumps(config))
@@ -205,6 +205,10 @@ def test_checkpoint_view(tmp_path):
         result["language_model_only"]
         and result["text_config"]["model_type"] == "qwen4_exp_text"
     )
+    text = result["text_config"]
+    assert text["neuron_ple_layer_ids"] == [2] and "ple_layer_ids" not in text
+    assert not any(key.startswith("indexer_") for key in text)
+    assert text["neuron_indexer_n_heads"] == 4 and text["neuron_indexer_budget"] == 2048
     for path in (source, view):
         assert (
             model_spec(SimpleNamespace(model_path=path))[1].package
@@ -249,3 +253,47 @@ def test_unread_kv_nan(dtype):
         expected, clean = model(*args, clean)
         actual, dirty = model(*args, dirty)
         torch.testing.assert_close(actual[:valid], expected[:valid], atol=0, rtol=0)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("period", [1, 2])
+def test_repetitive_prefill(period):
+    ref, model = pair()
+    for net in (ref, model):
+        for name, param in net.named_parameters():
+            if name.endswith(".A_log"):
+                param.fill_(-10)  # Keep nearby keys strongly coupled.
+    ids = torch.arange(128) % period + 17
+    expected = ref(ids[None], use_cache=False).logits[0]
+    actual, _ = model(ids, torch.arange(128), torch.tensor(128), model.initial_state())
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+    assert torch.equal(actual.argmax(-1), expected.argmax(-1))
+
+
+def test_delta_rule_correlated_keys():
+    from sglang_neuron.models.qwen4.layers import delta_rule
+
+    torch.manual_seed(17)
+    n = 137  # Two full chunks and an uneven tail.
+    q = torch.randn(2, n, 8)
+    k = torch.randn(2, 1, 8) + 0.01 * torch.randn_like(q)
+    k = torch.nn.functional.normalize(k, dim=-1)
+    v = torch.randn(2, n, 4)
+    beta = torch.rand(2, n) * 0.4 + 0.55
+    decay = -torch.rand(2, n) * 0.001
+    initial = torch.randn(2, 8, 4)
+    actual, state = delta_rule(q, k, v, decay, beta, initial)
+
+    # Independent token-by-token recurrence in FP64.
+    expected = []
+    s = initial.double()
+    for i in range(n):
+        key = k[:, i : i + 1].double()
+        s = decay[:, i, None, None].double().exp() * s
+        update = beta[:, i, None, None] * (v[:, i : i + 1] - key @ s)
+        s = s + key.transpose(1, 2) @ update
+        expected.append(q[:, i : i + 1].double() @ s)
+    torch.testing.assert_close(
+        actual, torch.cat(expected, 1).float(), atol=2e-5, rtol=2e-5
+    )
+    torch.testing.assert_close(state, s.float(), atol=2e-5, rtol=2e-5)

@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A miniature Qwen4 configuration and checkpoint writer for the CPU tests."""
+"""Create a tiny BF16 checkpoint and reference token IDs for the SGLang CPU server."""
 
-from transformers import Qwen4MoeTextConfig
+import argparse
+import json
+from pathlib import Path
+
+import torch
+from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 
 
 def tiny():
@@ -67,3 +72,44 @@ def checkpoint(path, ref):
         else:
             weights[name] = value
     save_file(weights, path / "model.safetensors")
+
+
+@torch.no_grad()
+def generate(path):
+    torch.manual_seed(42)
+    model = Qwen4MoeForCausalLM(tiny()).eval().bfloat16()
+    path.mkdir(parents=True, exist_ok=False)
+    checkpoint(path, model)
+    text = model.config.to_dict()
+    text.update(
+        model_type="qwen4_exp_text",
+        dtype="bfloat16",
+        mamba_ssm_dtype="float32",
+        split_ngram_parts=8,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],
+    )
+    from tools.qwen4.prepare_checkpoint import prepare_config
+    config = {
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "model_type": "qwen4_exp",
+        "language_model_only": True,
+        "text_config": text,
+        "dtype": "bfloat16",
+        "eos_token_id": 2,
+    }
+    prepare_config(config)
+    (path / "config.json").write_text(json.dumps(config, indent=2))
+    cases = []
+    for prompt in ([8, 2, 11, 12, 13], [7], list(range(3, 134))):
+        ids = torch.tensor([prompt])
+        for _ in range(4):
+            y = model(ids, use_cache=False).logits[:, -1]
+            ids = torch.cat((ids, y.argmax(-1, keepdim=True)), dim=1)
+        cases.append({"input_ids": prompt, "output_ids": ids[0, -4:].tolist()})
+    (path / "golden.json").write_text(json.dumps(cases, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    generate(parser.parse_args().path)

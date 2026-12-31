@@ -52,11 +52,32 @@ def convolve(conv, x, history, count):
     return F.silu(conv(seq.T.unsqueeze(0)).squeeze(0).T), tail
 
 
+def _inverse_unit_lower(lower):
+    """Invert I + lower by merging adjacent diagonal blocks in parallel."""
+    heads, tokens, _ = lower.shape
+    size = 1 << (tokens - 1).bit_length()
+    if size != tokens:
+        # Extend the system with independent identity rows for a short tail.
+        lower = F.pad(lower, (0, size - tokens, 0, size - tokens))
+
+    inv = lower.new_ones((heads, size, 1, 1))
+    width = 1
+    while width < size:
+        # For [[A, 0], [C, D]], the inverse has lower left -D^-1 C A^-1.
+        left, right = inv[:, ::2], inv[:, 1::2]
+        pairs = size // (2 * width)
+        blocks = lower.reshape(heads, pairs, 2 * width, pairs, 2 * width)
+        diagonal = blocks.diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2)
+        cross = diagonal[:, :, width:, :width]
+        bottom = torch.cat((-(right @ cross @ left), right), -1)
+        top = torch.cat((left, torch.zeros_like(left)), -1)
+        inv = torch.cat((top, bottom), -2)
+        width *= 2
+    return inv[:, 0, :tokens, :tokens]
+
+
 def delta_rule(q, k, v, decay, beta, state):
-    """Chunked delta rule, [heads, tokens, dim]. Within a chunk the updates
-    solve (I + L) u = rhs for strictly lower triangular L. Repeated squaring
-    terminates exactly when L**chunk_size = 0. No data-dependent loops.
-    """
+    """Chunked delta rule, [heads, tokens, dim]."""
     outputs = []
     for start in range(0, q.size(1), 64):
         sl = slice(start, start + 64)
@@ -65,14 +86,10 @@ def delta_rule(q, k, v, decay, beta, state):
         past = g.exp().unsqueeze(-1)
         distance = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().tril()
         keys = b.transpose(1, 2)
-        power = -(rate * (b @ keys) * distance).tril(-1)
         updates = rate * (values - past * (b @ state))
-        stride = 1
-        while stride < a.size(1):
-            updates = updates + power @ updates
-            stride *= 2
-            if stride < a.size(1):
-                power = power @ power
+        if a.size(1) > 1:
+            lower = (rate * (b @ keys) * distance).tril(-1)
+            updates = _inverse_unit_lower(lower) @ updates
         outputs.append(past * (a @ state) + ((a @ keys) * distance) @ updates)
         tail = (g[:, -1:] - g).exp().unsqueeze(-1)
         state = past[:, -1:] * state + keys @ (tail * updates)

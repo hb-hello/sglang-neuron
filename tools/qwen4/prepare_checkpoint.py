@@ -14,24 +14,33 @@ def prepare(source: Path, destination: Path):
         raise ValueError("expected a Qwen4 MoE composite checkpoint")
     if config.get("quantization_config") or text.get("quantization_config"):
         raise ValueError("use the BF16 checkpoint")
+    prepare_config(config)
+    # Never rewrite the downloaded checkpoint or overwrite an existing view.
+    destination.mkdir(parents=True, exist_ok=False)
+    for item in source.iterdir():
+        if item.is_file() and item.name != "config.json" and not item.name.startswith("."):
+            (destination / item.name).symlink_to(item)
+    (destination / "config.json").write_text(json.dumps(config, indent=2))
+
+
+def prepare_config(config):
+    text = config["text_config"]
+    # indexer_n_heads makes SGLang select its compressed QSA pool, but our short window
+    # uses dense attention. Transformers requires the indexer fields all or none, so
+    # stash them all. The model restores budget and ratio for its exactness guard.
+    for key in [k for k in text if k.startswith("indexer_")]:
+        text["neuron_" + key] = text.pop(key)
     config.update(
         model_type="qwen4_exp",
         architectures=["Qwen4ExpForConditionalGeneration"],
         language_model_only=True,
     )
     text["model_type"] = "qwen4_exp_text"
+    # SGLang allocates ShortConvPool and n-gram slots for ple_layer_ids.
+    # This batch-one graph owns both buffers and restores the IDs on its private config.
+    text["neuron_ple_layer_ids"] = text.pop("ple_layer_ids", [])
     if config.get("vision_config"):
         config["vision_config"]["model_type"] = "qwen4_exp"
-    # Never rewrite the downloaded checkpoint or overwrite an existing view.
-    destination.mkdir(parents=True, exist_ok=False)
-    for item in source.iterdir():
-        if (
-            item.is_file()
-            and item.name != "config.json"
-            and not item.name.startswith(".")
-        ):
-            (destination / item.name).symlink_to(item)
-    (destination / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
 
 if __name__ == "__main__":
