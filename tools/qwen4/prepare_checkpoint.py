@@ -3,7 +3,13 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from sglang_neuron.models.qwen4.checkpoint_format import uses_fp8
 
 
 def prepare(source: Path, destination: Path):
@@ -12,19 +18,27 @@ def prepare(source: Path, destination: Path):
     text = config["text_config"]
     if config.get("model_type") != "qwen4_moe" or not text.get("num_experts"):
         raise ValueError("expected a Qwen4 MoE composite checkpoint")
-    if config.get("quantization_config") or text.get("quantization_config"):
-        raise ValueError("use the BF16 checkpoint")
     prepare_config(config)
     # Never rewrite the downloaded checkpoint or overwrite an existing view.
     destination.mkdir(parents=True, exist_ok=False)
     for item in source.iterdir():
-        if item.is_file() and item.name != "config.json" and not item.name.startswith("."):
+        if (
+            item.is_file()
+            and item.name != "config.json"
+            and not item.name.startswith(".")
+        ):
             (destination / item.name).symlink_to(item)
     (destination / "config.json").write_text(json.dumps(config, indent=2))
 
 
 def prepare_config(config):
     text = config["text_config"]
+    if uses_fp8(config):
+        # The Qwen4 graph stores and decodes FP8 weights itself. Keep SGLang
+        # from dispatching to its own quantized linear implementations.
+        config.pop("quantization_config", None)
+        text.pop("quantization_config", None)
+        text["neuron_checkpoint_format"] = "fp8"
     # indexer_n_heads makes SGLang select its compressed QSA pool, but our short window
     # uses dense attention. Transformers requires the indexer fields all or none, so
     # stash them all. The model restores budget and ratio for its exactness guard.

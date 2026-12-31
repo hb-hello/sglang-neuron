@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare layer 1 PLE with Transformers using individual rows of the real BF16 table."""
+"""Compare layer 1 PLE with Transformers using individual rows of the real BF16 or FP8 table."""
 
 import argparse
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
+from safetensors.torch import save_file
 from transformers.models.qwen4_moe import modeling_qwen4_moe as hf
 
 from sglang_neuron.models.qwen4.model import PLE
+from sglang_neuron.models.qwen4.weights import Checkpoint
 from tools.qwen4.check_checkpoint import PREFIX, validate_config, validate_headers
 from tools.qwen4.check_components import compare
-from tools.qwen4.fetch_tensors import Snapshot
+from tools.qwen4.fetch_tensors import Snapshot, arguments
 
 
 class SelectedRows(torch.nn.Module):
@@ -23,6 +27,12 @@ class SelectedRows(torch.nn.Module):
         self.rows = snapshot.tensors[base + "shard_0.weight"]["shape"][0]
         self.ids = []
         self.values = {}
+        self.raw = {}
+        self.scale = (
+            snapshot.tensor(base + "weight_scale")
+            if snapshot.precision == "fp8"
+            else None
+        )
         # Transformers consults weight.device before the embedding call.
         self.register_buffer("weight", torch.empty(0), persistent=False)
 
@@ -32,10 +42,41 @@ class SelectedRows(torch.nn.Module):
             if index not in self.values:
                 part, row = divmod(index, self.rows)
                 key = f"{self.base}shard_{part}.weight"
-                self.values[index] = self.snapshot.tensor(key, row=row).float()
+                value = self.snapshot.tensor(key, row=row)
+                if self.scale is not None:
+                    self.raw[index] = value
+                    value = (value.float() * self.scale.float()).bfloat16()
+                self.values[index] = value.float()
         return torch.stack([self.values[i] for i in ids.flatten().tolist()]).view(
             *ids.shape, -1
         )
+
+    def reload_fp8(self):
+        # Repack the sampled rows as eight small physical parts so the production loader
+        # can assemble them without materializing the whole PLE table. Later calls return
+        # the loaded codes for the candidate to decode.
+        ids = sorted(self.raw)
+        packed = torch.stack([self.raw[i] for i in ids])
+        parts = 8
+        if len(ids) % parts:
+            raise ValueError("expected an even split of PLE rows")
+        tensors = {self.base + "weight_scale": self.scale}
+        for j, part in enumerate(packed.chunk(parts)):
+            tensors[f"{self.base}shard_{j}.weight"] = part
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            save_file(tensors, path / "model.safetensors")
+            (path / "config.json").write_text(json.dumps(self.snapshot.config))
+            ckpt = Checkpoint(path)
+            name = self.base.removeprefix("model.language_model.") + "weight"
+            for tp in (1, 8):
+                loaded = torch.cat(
+                    [ckpt.table(name, len(ids) // tp, r, tp) for r in range(tp)]
+                )
+                if not torch.equal(loaded, packed.view(torch.uint8)):
+                    raise ValueError(f"TP{tp}: loaded PLE codes differ")
+            self.values = dict(zip(ids, loaded))
+            return ckpt.ple_scale(name)
 
 
 @torch.no_grad()
@@ -43,6 +84,8 @@ def check_ple(snapshot):
     validate_headers(snapshot)
     validate_config(snapshot)
     c = hf.Qwen4MoeTextConfig(**snapshot.config["text_config"])
+    if snapshot.precision == "fp8":
+        c.neuron_checkpoint_format = "fp8"
     prefix = PREFIX + "1.ple."
     with torch.device("meta"):
         reference = hf.Qwen4MoeTextPLELayer(c, 1, 0)
@@ -65,6 +108,8 @@ def check_ple(snapshot):
     )
     expected = x + reference(x[None], tokens[None], cache=None)[0]
     expected_ids = table.ids.pop()
+    if snapshot.precision == "fp8":
+        candidate.ngram_scale = table.reload_fp8()
     tail = torch.zeros((c.ple_conv_kernel_size - 1) * c.ngram_size, x.shape[1])
     context = tokens.new_full((c.ngram_size - 1,), c.eos_token_id)
     outputs = []
@@ -81,7 +126,6 @@ def check_ple(snapshot):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", type=Path, default=Path("build/qwen4-checkpoints"))
-    parser.add_argument("--offline", action="store_true")
+    arguments(parser)
     args = parser.parse_args()
-    check_ple(Snapshot(args.cache, offline=args.offline))
+    check_ple(Snapshot(args.cache, args.precision, args.offline))

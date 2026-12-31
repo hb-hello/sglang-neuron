@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Create a tiny BF16 checkpoint and reference token IDs for the SGLang CPU server."""
+"""Create a tiny BF16 or FP8 checkpoint and reference token IDs for the SGLang CPU server."""
 
 import argparse
 import json
@@ -44,7 +44,7 @@ def tiny():
     return c
 
 
-def checkpoint(path, ref):
+def checkpoint(path, ref, fp8=False):
     from safetensors.torch import save_file
 
     weights = {}
@@ -52,6 +52,8 @@ def checkpoint(path, ref):
         if name.startswith("model."):
             name = "model.language_model." + name[6:]
         if name.endswith("ngram_embedding.weight"):
+            # Reach the largest code so that lookups cover magnitudes above 240.
+            table_scale = (value.float().abs().max() / 448).bfloat16().reshape(1)
             for i, part in enumerate(value.chunk(8)):
                 weights[
                     name.replace(
@@ -71,15 +73,34 @@ def checkpoint(path, ref):
                     weights[base + "down_proj.weight"] = expert
         else:
             weights[name] = value
+    if fp8:
+        # state_dict tensors and the split views above share storage with the
+        # reference. Round it to the represented BF16 values for golden IDs.
+        for key, value in list(weights.items()):
+            if ".experts." in key:
+                # All the miniature expert matrices fit inside a single block.
+                assert max(value.shape) <= 128
+                scale = (value.float().abs().max() / 448).clamp_min(1e-8).reshape(1, 1)
+                weights[key + "_scale_inv"] = scale
+            elif ".ngram_embedding.shard_" in key:
+                scale = table_scale
+                weights[key.split("shard_")[0] + "weight_scale"] = scale
+            else:
+                continue
+            encoded = (
+                (value.float() / scale.float()).clamp(-448, 448).to(torch.float8_e4m3fn)
+            )
+            weights[key] = encoded
+            value.copy_(encoded.float() * scale.float())
     save_file(weights, path / "model.safetensors")
 
 
 @torch.no_grad()
-def generate(path):
+def generate(path, fp8=False):
     torch.manual_seed(42)
     model = Qwen4MoeForCausalLM(tiny()).eval().bfloat16()
     path.mkdir(parents=True, exist_ok=False)
-    checkpoint(path, model)
+    checkpoint(path, model, fp8=fp8)
     text = model.config.to_dict()
     text.update(
         model_type="qwen4_exp_text",
@@ -89,6 +110,7 @@ def generate(path):
         layer_types=["linear_attention"] * 3 + ["full_attention"],
     )
     from tools.qwen4.prepare_checkpoint import prepare_config
+
     config = {
         "architectures": ["Qwen4ExpForConditionalGeneration"],
         "model_type": "qwen4_exp",
@@ -97,6 +119,11 @@ def generate(path):
         "dtype": "bfloat16",
         "eos_token_id": 2,
     }
+    if fp8:
+        config["quantization_config"] = {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+        }
     prepare_config(config)
     (path / "config.json").write_text(json.dumps(config, indent=2))
     cases = []
@@ -112,4 +139,6 @@ def generate(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    generate(parser.parse_args().path)
+    parser.add_argument("--fp8", action="store_true")
+    args = parser.parse_args()
+    generate(args.path, fp8=args.fp8)

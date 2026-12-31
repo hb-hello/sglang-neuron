@@ -3,6 +3,7 @@
 
 import argparse
 import copy
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -105,6 +106,36 @@ def dequantize(s, key):
     ).reshape_as(weight)
 
 
+def check_trn2(ckpt, cfg, tp, packed, x, ids, scores, baseline):
+    """Compare to full rows requantized independently before any sharding."""
+    cfg = copy.copy(cfg)
+    cfg.neuron_fp8_target = "trn2"
+    ref = hf.Qwen4MoeTextExperts(cfg)
+    ref.load_state_dict(packed)
+    expected = ref(x, ids, scores)
+    actual = torch.zeros_like(expected)
+    gate, up = packed["gate_up_proj"].chunk(2, 1)
+    every = torch.arange(cfg.num_experts)
+    for rank in range(tp):
+        with torch.device("meta"):
+            stored = Experts(cfg, tp)
+        stored.load_state_dict(
+            ckpt.row_experts("mlp.experts", cfg, rank, tp), assign=True
+        )
+        for kind, expected_slice in (
+            ("gate_up", torch.cat([t.chunk(tp, 1)[rank] for t in (gate, up)], 1)),
+            ("down", packed["down_proj"].chunk(tp, 2)[rank].transpose(1, 2)),
+        ):
+            torch.testing.assert_close(
+                stored.select(kind, every, x.dtype), expected_slice, rtol=0, atol=0
+            )
+        actual += stored(x, ids, scores)
+    compare(f"Trn2 routed experts TP{tp}", actual, expected)
+    print(
+        f"Trn2 relative L2 change from original weights: {(actual - baseline).norm() / baseline.norm():.3%}"
+    )
+
+
 def check_moe(s, c, tp):
     prefix = PREFIX + "0.mlp."
     x = torch.randn(1, c.hidden_size)
@@ -117,44 +148,95 @@ def check_moe(s, c, tp):
     local_ids = torch.arange(len(chosen))[None]
     cfg = copy.copy(c)
     cfg.num_experts = len(chosen)
+    fp8 = s.precision == "fp8"
     base = prefix + "experts."
     packed = {}
-    if s.precision == "fp8":
-        split = {}
-        for j, expert in enumerate(chosen):
-            for proj in ("gate", "up", "down"):
-                key = f"{expert}.{proj}_proj.weight"
-                split[f"experts.{j}.{proj}_proj.weight"] = dequantize(s, base + key)
+    if fp8:
+        local = {}
+        trn2 = {}
         for proj in ("gate", "up", "down"):
-            packed[proj] = torch.stack(
-                [split[f"experts.{j}.{proj}_proj.weight"] for j in range(len(chosen))]
-            )
+            reference = []
+            rows = []
+            for j, expert in enumerate(chosen):
+                key = f"{base}{expert}.{proj}_proj.weight"
+                # Exercise the actual FP8 loader on raw tensors, independently
+                # of the reference's full-matrix broadcast.
+                for suffix in ("", "_scale_inv"):
+                    local[f"mlp.experts.{j}.{proj}_proj.weight{suffix}"] = s.tensor(
+                        key + suffix
+                    )
+                weight = dequantize(s, key)
+                reference.append(weight.bfloat16().float())
+                scale = weight.abs().amax(1, keepdim=True) / 240
+                scale[scale == 0] = 1
+                quant = (weight / scale).to(torch.float8_e4m3fn)
+                rows.append((quant.float() * scale).bfloat16().float())
+            trn2[proj] = torch.stack(rows)
+            packed[proj] = torch.stack(reference)
         packed = {
             "gate_up_proj": torch.cat((packed["gate"], packed["up"]), 1),
             "down_proj": packed["down"],
         }
-        local = split
     else:
         for proj in ("gate_up_proj", "down_proj"):
             packed[proj] = torch.stack(
                 [s.tensor(base + proj, row=j).float() for j in chosen]
             )
-        local = {"experts." + k: v for k, v in packed.items()}
+        local = {"mlp.experts." + k: v for k, v in packed.items()}
     ref = hf.Qwen4MoeTextExperts(cfg)
     ref.load_state_dict(packed)
     expected = ref(x, local_ids, scores)
     actual = torch.zeros_like(expected)
     with TemporaryDirectory() as directory:
         save_file(local, Path(directory) / "model.safetensors")
+        (Path(directory) / "config.json").write_text(json.dumps(s.config))
         ckpt = Checkpoint(directory)
         with torch.device("meta"):
             experts = Experts(cfg, tp)
+            if fp8:
+                raw_cfg = copy.copy(cfg)
+                raw_cfg.neuron_checkpoint_format = "fp8"
+                stored = Experts(raw_cfg, tp)
         for rank in range(tp):
-            experts.load_state_dict(
-                {k: ckpt.expert("experts." + k, cfg, rank, tp) for k in packed},
-                assign=True,
-            )
-            actual += experts(x, local_ids, scores)
+            gate, up = packed["gate_up_proj"].chunk(2, 1)
+            expected_shard = {
+                "gate_up_proj": torch.cat(
+                    [t.chunk(tp, 1)[rank] for t in (gate, up)], 1
+                ),
+                "down_proj": packed["down_proj"].chunk(tp, 2)[rank],
+            }
+            loaded = {
+                k: ckpt.expert("mlp.experts." + k, cfg, rank, tp).float()
+                for k in packed
+            }
+            torch.testing.assert_close(loaded, expected_shard, rtol=0, atol=0)
+            experts.load_state_dict(loaded, assign=True)
+            output = experts(x, local_ids, scores)
+            if fp8:
+                # The stored codes must decode to exactly the expanded weights. The product uses
+                # the transposed down weights, so its FP32 sum can round differently.
+                raw = {
+                    k: ckpt.expert("mlp.experts." + k, cfg, rank, tp, raw=True)
+                    for k in packed
+                }
+                for k in ("gate_up_scale", "down_scale"):
+                    raw[k] = ckpt.expert_scale("mlp.experts." + k, cfg, rank, tp)
+                stored.load_state_dict(raw, assign=True)
+                every = torch.arange(len(chosen))
+                decoded = {
+                    "gate_up_proj": stored.select("gate_up", every, x.dtype),
+                    "down_proj": stored.select("down", every, x.dtype).transpose(1, 2),
+                }
+                torch.testing.assert_close(decoded, loaded, rtol=0, atol=0)
+                baseline, output = output, stored(x, local_ids, scores)
+                compare(f"rank {rank} FP8 storage against BF16", output, baseline)
+            actual += output
+        if fp8:
+            row_weights = {
+                "gate_up_proj": torch.cat((trn2.pop("gate"), trn2.pop("up")), 1),
+                "down_proj": trn2["down"],
+            }
+            check_trn2(ckpt, raw_cfg, tp, row_weights, x, local_ids, scores, expected)
     compare(f"routed experts TP{tp}", actual, expected)
 
 

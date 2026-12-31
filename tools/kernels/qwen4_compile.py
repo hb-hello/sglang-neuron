@@ -16,8 +16,11 @@ def configuration(args):
     if args.config:
         raw = json.loads(args.config.read_text())
         fields = raw.get("text_config", raw)
-        if raw.get("quantization_config") or fields.get("quantization_config"):
-            raise ValueError("expected an unquantized Qwen4 checkpoint config")
+        from sglang_neuron.models.qwen4.checkpoint_format import uses_fp8
+
+        if uses_fp8(raw):  # The PLE table and experts keep FP8 storage.
+            fields["neuron_checkpoint_format"] = "fp8"
+            fields["neuron_fp8_target"] = getattr(args, "target", "trn3")
     else:
         fields = {
             "vocab_size": 248320,
@@ -103,7 +106,9 @@ def compile_graph(args, report):
     from torch_neuronx.compiler import compile_only
 
     from sglang_neuron.backend import stack
+    from sglang_neuron.models.qwen4.checkpoint_format import expert_compiler_args
 
+    flags = expert_compiler_args(compiler_args(args.phase), configuration(args))
     dist.init_process_group("fake", store=dist.HashStore(), rank=0, world_size=args.tp)
     try:
         group = dist.group.WORLD
@@ -111,10 +116,13 @@ def compile_graph(args, report):
         with (
             torch.no_grad(),
             compile_only(),
-            stack.compile_scope(compiler_args(args.phase)),
+            stack.compile_scope(flags),
         ):
-            if stack.normalize_target_family(stack.get_platform_target()) != "trn3":
-                raise RuntimeError("expected a Trn3 compiler target")
+            if (
+                stack.normalize_target_family(stack.get_platform_target())
+                != args.target
+            ):
+                raise RuntimeError(f"expected a {args.target} compiler target")
             graph = build(args, group if args.tp > 1 else None)
             # Parameters and persistent state are inputs. Keep the actual small PLE hash constants.
             device = torch.device("neuron", 0)
@@ -158,8 +166,9 @@ def compile_graph(args, report):
 
 def main(phase, argv=None):
     parser = argparse.ArgumentParser(
-        description=f"Compile Qwen4 {phase} for Trn3 with synthetic BF16 weights."
+        description=f"Compile Qwen4 {phase} with synthetic weights."
     )
+    parser.add_argument("--target", choices=("trn2", "trn3"), default="trn3")
     parser.add_argument("--layers", type=int, default=4)
     parser.add_argument("--tp", type=int, default=8)
     parser.add_argument("--context", type=int, default=2048)
@@ -182,6 +191,7 @@ def main(phase, argv=None):
     args.cache_root = args.cache_root.resolve()
     report = {
         "phase": phase,
+        "target": args.target,
         "layers": args.layers,
         "tp": args.tp,
         "context": args.context,
@@ -198,7 +208,7 @@ def main(phase, argv=None):
         else:
             os.environ.update(
                 TORCH_NEURONX_COMPILE_ONLY="1",
-                NEURON_RT_FAKE_INSTANCE_TYPE="trn3.48xlarge",
+                NEURON_RT_FAKE_INSTANCE_TYPE=f"{args.target}.48xlarge",
                 NEURON_LOGICAL_NC_CONFIG="2",
                 SGLANG_NEURON_CPU_MODE="0",
                 TORCH_NEURONX_VOCAB_SHARDING_SPMD_DISABLE="1",

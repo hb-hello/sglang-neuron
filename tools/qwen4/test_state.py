@@ -138,7 +138,7 @@ def test_reject_invalid_tp_and_batch():
         )
 
 
-def test_refuse_quantized_serving_checkpoint(tmp_path):
+def test_refuse_incomplete_fp8_config(tmp_path):
     import json
 
     from tools.qwen4.prepare_checkpoint import prepare

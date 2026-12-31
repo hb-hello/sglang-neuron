@@ -74,6 +74,7 @@ def validate_config(s):
             or quant["weight_block_size"] != [128, 128]
         ):
             raise ValueError("expected FP8 with 128x128 blocks")
+        c = {**c, "neuron_checkpoint_format": "fp8"}
     elif quant:
         raise ValueError("unexpected quantization")
     return SimpleNamespace(**c)
@@ -81,7 +82,6 @@ def validate_config(s):
 
 def validate_layout(s, c):
     fp8 = s.precision == "fp8"
-    scales = set()
     h, w, e = c.hidden_size, c.moe_intermediate_size, c.num_experts
     for i in range(c.num_hidden_layers):
         base = f"{PREFIX}{i}.mlp.experts."
@@ -96,20 +96,19 @@ def validate_layout(s, c):
                 require(
                     s, name + "_scale_inv", "F32", [(n + 127) // 128 for n in shape]
                 )
-                scales.add(name + "_scale_inv")
     for i in c.ple_layer_ids:
         base = f"{PREFIX}{i - 1}.ple.ple_embedding.ngram_embedding."
         if fp8:
             require(s, base + "weight_scale", "BF16", [1])
-            scales.add(base + "weight_scale")
             scale = s.tensor(base + "weight_scale").item()
             if not math.isfinite(scale) or scale <= 0:
                 raise ValueError(f"{base}invalid PLE scale")
-    return scales
 
 
 class MetaCheckpoint(Checkpoint):
-    """Use the production slicing and assembly code. FP8 shapes represent dequantized weights."""
+    """Use the production slicing and assembly code. Only the small PLE constants have values."""
+
+    storage_device = "meta"
 
     def __init__(self, s, model):
         super().__init__(s.path)
@@ -143,23 +142,38 @@ class MetaCheckpoint(Checkpoint):
                     [rows * model.tp // parts, dim],
                 )
 
-    def read(self, name, rows=None):
+    def _scale(self, name, shape):
+        key, _ = self.files[name]
+        expert = ".experts." in name
+        require(self.snapshot, key, "F32" if expert else "BF16", list(shape))
+        self.used.add(key)
+        if expert:
+            return torch.empty(shape, device="meta")
+        return self.snapshot.tensor(key).float()
+
+    def _meta(self, name, rows, stored, dtype):
         key, _ = self.files[name]
         item = self.snapshot.tensors[key]
-        quantized = self.snapshot.precision == "fp8" and (
-            ".experts." in name or ".ngram_embedding." in name
-        )
-        if item["dtype"] != ("F8_E4M3" if quantized else "BF16"):
+        if item["dtype"] != stored:
             raise ValueError(f"{key}: unexpected dtype {item['dtype']}")
         self.used.add(key)
-        value = torch.empty(item["shape"], device="meta", dtype=torch.bfloat16)
+        value = torch.empty(item["shape"], device="meta", dtype=dtype)
         return value if rows is None else value[rows]
 
+    def codes(self, name, rows=None):
+        return self._meta(name, rows, "F8_E4M3", torch.uint8)
 
-def validate(s, degrees):
+    def read(self, name, rows=None):
+        if self.fp8 and ".ngram_embedding." in name:
+            return self.codes(name, rows)
+        return self._meta(name, rows, "BF16", torch.bfloat16)
+
+
+def validate(s, degrees, target="trn3"):
     total = validate_headers(s)
     c = validate_config(s)
-    scales = validate_layout(s, c)
+    c.neuron_fp8_target = target
+    validate_layout(s, c)
     print(
         f"{s.precision}: {len(s.starts)} shards, {len(s.tensors)} tensors, {total} payload bytes"
     )
@@ -172,7 +186,7 @@ def validate(s, degrees):
         for rank in range(tp):
             checkpoint.load(model, rank, "meta")
         skipped = Counter()
-        for key in s.tensors.keys() - checkpoint.used - scales:
+        for key in s.tensors.keys() - checkpoint.used:
             if key.startswith("model.visual."):
                 skipped["vision"] += 1
             elif key.startswith("mtp."):
@@ -181,8 +195,9 @@ def validate(s, degrees):
                 skipped["indexer"] += 1
             else:
                 raise ValueError(f"unconsumed tensor {key}")
+        size = sum(p.numel() * p.element_size() for p in model.parameters()) / 2**30
         print(
-            f"TP{tp}: {len(checkpoint.used)} inputs, {len(scales)} scales, excluded {dict(skipped)}"
+            f"TP{tp}: {len(checkpoint.used)} inputs, {size:.2f} GiB per rank, excluded {dict(skipped)}"
         )
 
 
@@ -190,5 +205,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     arguments(parser)
     parser.add_argument("--tp", type=int, nargs="+", default=[1, 8])
+    parser.add_argument("--target", choices=("trn2", "trn3"), default="trn3")
     args = parser.parse_args()
-    validate(Snapshot(args.cache, args.precision, args.offline), args.tp)
+    validate(Snapshot(args.cache, args.precision, args.offline), args.tp, args.target)

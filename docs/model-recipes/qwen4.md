@@ -1,7 +1,29 @@
 # Qwen4-35B-A3B on Neuron (experimental)
 
-The target is a local BF16 copy of Qwen/Qwen4-35B-A3B. The offline unit tests use a miniature checkpoint.
-Four-layer Trn3 graphs compile on CPU. Full-model serving and hardware execution remain unverified.
+Use a local copy of `Qwen/Qwen4-35B-A3B` or `Qwen/Qwen4-35B-A3B-FP8`. Both compute in BF16.
+For FP8, the server selects the routed expert format from the Neuron target at load time.
+The checkpoint on disk stays unchanged.
+
+| Storage | TP8 parameters per rank | Routed experts |
+| --- | ---: | --- |
+| BF16 | 14.60 GiB | BF16 |
+| FP8 on Trn3 | 8.47 GiB | Original E4M3FN bytes and FP32 scales per 128 × 128 block |
+| FP8 on Trn2 | 8.55 GiB | Requantized E4M3 bytes and FP32 scales per output row |
+
+These estimates exclude state, scratch space and runtime overhead. On Trn2 the loader expands each
+expert projection in FP32 and follows vLLM-Neuron PR #296 by scaling each row to a maximum magnitude
+of 240. A zero row uses scale 1. Each rank reads full down-projection rows before slicing so all
+ranks agree on the scales. This adds CPU work and can change greedy token IDs. Only the Trn2 FP8
+graph enables the compiler's E4M3FN-to-E4M3 conversion option. Its native casts see only bounded
+expert codes. Both targets keep the original PLE bytes and scalar scale, using integer decoding
+for the full E4M3FN range.
+
+The graph decodes only selected rows and routed experts. TP splits every expert's intermediate
+channels across ranks. The loader transposes FP8 down projections to avoid a compiler scheduling
+stall. Matrix products use BF16. Hardware throughput and full-model accuracy remain unverified.
+
+The offline unit tests use a miniature checkpoint.
+Four-layer Trn3 graphs compile on CPU. Trn2 FP8 offline checks use TP8 and 16-token prefill.
 
 ## CPU checks
 
@@ -48,38 +70,63 @@ done
 - `python -m tools.qwen4.fetch_tensors` caches the index and headers. Optional positional arguments
   are complete tensor names. Each range is limited to 64 MiB.
 
-The FP8 checks simulate dequantized shapes and unpack sampled FP8 experts using their 128 × 128
-block scales. Production inference still requires BF16. Hardware execution and full-model accuracy
-need separate verification.
+The FP8 component check feeds raw expert tensors and scales through the production loader.
+It verifies every rank against an independent dequantization of each full matrix, including
+the TP8 case where adjacent 64-channel slices share one scale block. The stored codes and scales
+must decode to exactly those BF16 slices on Trn3. The Trn2 check compares against independent
+full-row requantization before TP slicing and reports the relative L2 change in MoE output.
+Use `--target trn2` with `check_checkpoint` to validate the row-scaled layout from metadata.
 
-### Check a complete BF16 layer and PLE on CPU
+### Check a complete decoder layer and PLE on CPU
 
 These TP1 checks use the same cache and support `--offline` after the first run.
 
 ```bash
 OMP_NUM_THREADS=1 python -m tools.qwen4.check_ple
 OMP_NUM_THREADS=1 python -m tools.qwen4.check_layer
+OMP_NUM_THREADS=1 python -m tools.qwen4.check_ple --precision fp8
+OMP_NUM_THREADS=1 python -m tools.qwen4.check_layer --precision fp8
 ```
 
 The PLE check compares layer 1 hash IDs and the output after lookup, gating and convolution.
 It loads 64 distinct embedding rows on demand, with an EOS inside a chunk and a final decode step.
-The layer check reads all layer 0 weights including 256 routed experts (about 1.6 GiB on disk).
-It runs on real embedding rows in FP32 and shares the weight storage between implementations.
+For FP8 it also checks assembly of the sampled rows at TP1 and TP8, then decodes the raw codes in the lookup.
+The layer check reads all layer 0 weights including 256 routed experts (about 1.6 GiB for
+BF16 or 0.9 GiB for FP8, plus 0.75 GiB temporary space for FP8). It checks every FP8 expert
+projection against an independent block-scale expansion and rounds to BF16 before comparison.
+Our layer then decodes the stored codes while Transformers uses the expanded weights.
+It runs on real embedding rows in FP32 and shares all other weights between implementations.
 It compares both hyper-connection mixers, GDN, MoE and final residual streams against a single
 Transformers forward pass. The candidate runs seven prefill tokens and one decode token.
 
+### GDN numerical stability
+
+Keep the block triangular inverse in the 64-token delta rule. With the pinned BF16 weights,
+344 of 960 GDN heads across the 30 linear-attention layers had a decay-only half-life of
+at least 64 tokens when the input projection was set to zero. This estimate uses
+`log(2) / (exp(A_log) * softplus(dt_bias))`. The input projection and delta updates
+change how much information survives on a real sequence.
+
+In a CPU spot check with layer 0 BF16 projections, the previous repeated-squaring
+implementation produced a maximum absolute recurrent-state error of 2.32 × 10²⁰ for
+128 copies of token 17. The block inverse reduced that error to 2.68 × 10⁻⁷. Both used
+FP32 recurrence arithmetic and were compared against a token-by-token FP64 recurrence
+on the same projected inputs. A varied 128-token English paragraph also triggered the failure.
+
 ### Check the SGLang CPU server
 
-Generate the miniature BF16 fixture once with the CPU Transformers environment. Choose a new directory.
+Generate miniature fixtures with the CPU Transformers environment. Choose new directories.
 
 ```bash
 OMP_NUM_THREADS=1 python -m tools.qwen4.cpu_fixture build/qwen4-http
+OMP_NUM_THREADS=1 python -m tools.qwen4.cpu_fixture build/qwen4-http-fp8 --fp8
 ```
 
 From the same checkout in the SGLang 43881a7 serving environment with this plugin installed, run
 
 ```bash
 python -m tools.qwen4.check_http build/qwen4-http
+python -m tools.qwen4.check_http build/qwen4-http-fp8
 ```
 
 The tool launches a TP1 CPU server on an ephemeral loopback port, waits for health, compares
@@ -87,7 +134,7 @@ four greedy token IDs per request with the fixture and stops the server. The thr
 a 131-token input that crosses the 128-token prefill boundary. It repeats the first request after
 the other two. Token IDs bypass the tokenizer. Set `--startup-timeout` in seconds for slow hosts.
 
-## Compile for Trn3 without hardware
+## Compile for Trn2 or Trn3 without hardware
 
 Run from the checkout root with the Neuron SDK 2.34.1 versions of torch-neuronx, neuronx-cc,
 NKI and the runtime libraries. The scripts use Python 3.14, PyTorch 2.14 and safetensors.
@@ -112,7 +159,15 @@ podman run --rm -v "$PWD:/work/qwen4:ro" -v "$PWD/build/qwen4-neff:/cache:rw" \
 Both tools compile the BF16 model through the local LM head with a fake process group for rank zero.
 The TP reductions are part of the compiled program. No communication, sampling or inference runs.
 The first four layers include PLE, three GDN blocks and one attention block.
-Use `--config /path/to/config.json` to supply local dimensions, or `--layers 40` for the full depth.
+Use `--config /path/to/config.json` with the original BF16 or FP8 checkpoint config, or `--layers 40` for the full depth.
+The defaults are Trn3 and BF16. For Trn2 FP8 use the same config as for Trn3.
+
+```bash
+python tools/kernels/qwen4_decode_compile.py --target trn2 --config /models/Qwen4-35B-A3B-FP8/config.json
+python tools/kernels/qwen4_prefill_compile.py --target trn2 --config /models/Qwen4-35B-A3B-FP8/config.json --tokens 16
+```
+
+A four-layer FP8 prefill compile peaked at about 15 GiB of host memory and took 11 minutes on two cores.
 Add `--dry-run` to check shapes and per-rank parameter size on CPU PyTorch without the SDK.
 A dry run produces no NEFF.
 
@@ -120,12 +175,14 @@ The final JSON line reports the target, elapsed compilation time including graph
 executable size and matching NEFF paths under `build/qwen4-neff` or `--cache-root`. Repeated calls
 can use the cache. The serving graph also includes a sampler and may require its own compilation.
 
-## First Trn3 run
+## First hardware run
 
 Use the project's Neuron environment with this checkout installed and SGLang **43881a7**.
 The pinned SGLang recognizes the older Qwen4Exp name. The preparation command creates a new directory
 with an adapted config (including language_model_only) and symlinks to the original checkpoint files.
-Keep the source available. The following is a proposed validation command.
+Keep the source available. For FP8 use `/models/Qwen4-35B-A3B-FP8` as the preparation input
+and choose a fresh destination. Keep `--dtype bfloat16` and omit `--quantization`. The prepared
+view records the input format so the Qwen4 model keeps the PLE table and experts in FP8. The following is a proposed validation command.
 
 ```bash
 python tools/pin_upstream_sources.py --check
@@ -138,7 +195,10 @@ SGLANG_NEURON_SAMPLER=greedy python -m sglang.launch_server \
 ```
 
 On a reference machine with Transformers, Accelerate and enough memory for the full BF16 checkpoint,
-generate expected greedy IDs. Use the same model revision on both machines.
+generate expected greedy IDs. Use the same model revision on both machines. For the FP8 path, a matching reference must
+dequantize the same FP8 weights to BF16 before inference. For Trn2 the reference must also reproduce
+the row requantization in FP32 before rounding to BF16. The BF16 release and native FP8
+inference can give different greedy IDs.
 
 ```bash
 python tools/qwen4/validate_trn3.py golden.json --reference /models/Qwen4-35B-A3B
@@ -161,6 +221,6 @@ python tools/qwen4/validate_trn3.py golden.json --server http://127.0.0.1:30000
   Longer windows require sparse QSA. Vision and MTP weights are skipped.
 * Attention and GDN split by head, replicating KV heads when needed. Experts split by intermediate
   width. The LM head and PLE split by row. Token embeddings, shared experts and hyper-connections
-  are replicated. The TP8 parameter estimate is 14.6 GiB per rank before state and compiler workspace.
+  are replicated. The TP8 parameter estimate is 14.6 GiB per rank for BF16 or 8.47–8.55 GiB for FP8 before state and compiler workspace.
 * The initial graph uses PyTorch operations throughout. Check Neuron lowering, peak memory, state
   writeback, collective behavior and greedy IDs before tuning or substituting NKI kernels.

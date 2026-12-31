@@ -15,6 +15,37 @@ def rms(x, eps):
     return y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps)
 
 
+def decode_e4m3(codes):
+    """Exact FP32 values of E4M3FN codes held as uint8. Adapted from vllm-neuron's Qwen4 PLE.
+
+    Trn2 reads magnitudes above 240 in its native E4M3 format as infinity, and PLE tables use them.
+    Integer fields and exact powers of two avoid FP8 dtypes and bitcasts. The loader rejects NaN codes.
+    """
+    x = codes.to(torch.int32)
+    exponent, mantissa = (x >> 3) & 15, x & 7
+    normal = exponent != 0
+    value = torch.where(normal, mantissa + 8, mantissa).float() * 2.0**-10
+    shift = torch.where(normal, exponent, 1)
+    for bit, factor in ((1, 2.0), (2, 4.0), (4, 16.0), (8, 256.0)):
+        value = value * torch.where((shift & bit) != 0, factor, 1.0)
+    # Multiplying by the sign keeps negative zero.
+    return value * (1 - 2 * (x >> 7)).float()
+
+
+def decode_blocks(codes, scale):
+    """BF16 matrices from [N, rows, cols] codes and [N, row blocks, col blocks] FP32 scales.
+
+    Trn3 uses the checkpoint blocks. Trn2 uses one scale per output row
+    (per column for transposed down weights) and codes bounded to ±240.
+    """
+    n, rows, cols = codes.shape
+    _, r, c = scale.shape
+    value = codes.view(torch.float8_e4m3fn).float()
+    value = value.view(n, r, rows // r, c, cols // c)
+    # Round once, like the loader does when it expands the whole matrix.
+    return (value * scale.view(n, r, 1, c, 1)).bfloat16().view(n, rows, cols)
+
+
 class Norm(nn.Module):
     def __init__(self, c, width, groups=1):
         super().__init__()

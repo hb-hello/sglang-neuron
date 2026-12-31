@@ -7,13 +7,28 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .layers import Attention, DeltaNet, Mixer, Norm, convolve, linear
+from .checkpoint_format import row_scaled, scale_step
+from .layers import (
+    Attention,
+    DeltaNet,
+    Mixer,
+    Norm,
+    convolve,
+    decode_blocks,
+    decode_e4m3,
+    linear,
+)
 from .ngram import build_ngram_layout
 from .ngram_device import (
     DeviceNGramConsts,
     ngram_ids_from_windows,
     windows_from_context,
 )
+
+
+def stores_fp8(c):
+    """Whether the PLE table and routed experts keep their FP8 codes. Compute is always BF16."""
+    return getattr(c, "neuron_checkpoint_format", None) == "fp8"
 
 
 def reduce_shards(group, x):
@@ -35,8 +50,43 @@ class Experts(nn.Module):
     def __init__(self, c, tp):
         super().__init__()
         h, e, i = c.hidden_size, c.num_experts, c.moe_intermediate_size // tp
-        self.gate_up_proj = nn.Parameter(torch.empty(e, 2 * i, h))
-        self.down_proj = nn.Parameter(torch.empty(e, h, i))
+        self.fp8 = stores_fp8(c)
+        self.row_scaled = row_scaled(c)
+
+        def weight(*shape, dtype=None):
+            return nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)
+
+        if self.fp8:
+            self.gate_up_proj = weight(e, 2 * i, h, dtype=torch.uint8)
+            # Store down transposed, as wide rows. Decoding [hidden, i] matrices, or transposing them
+            # back before the product, stalls the Neuron compiler's scheduler.
+            self.down_proj = weight(e, i, h, dtype=torch.uint8)
+            if self.row_scaled:
+                self.gate_up_scale = weight(e, 2 * i, 1, dtype=torch.float32)
+                self.down_scale = weight(e, 1, h, dtype=torch.float32)
+                return
+            rows, cols = i // scale_step(i), h // scale_step(h)
+            self.gate_up_scale = weight(e, 2 * rows, cols, dtype=torch.float32)
+            self.down_scale = weight(e, rows, cols, dtype=torch.float32)
+        else:
+            self.gate_up_proj = weight(e, 2 * i, h)
+            self.down_proj = weight(e, h, i)
+
+    def _apply(self, fn, recurse=True):
+        # A module-wide BF16 cast must not round the FP32 scales. Moves between devices still apply.
+        def keep_dtype(t):
+            out = fn(t)
+            return out if out.dtype == t.dtype else t.to(out.device)
+
+        return super()._apply(keep_dtype if self.fp8 else fn, recurse)
+
+    def select(self, name, rows, dtype):
+        """Gather experts, then expand only those from FP8. FP8 down weights are transposed."""
+        packed = getattr(self, name + "_proj").index_select(0, rows)
+        if self.fp8:
+            scale = getattr(self, name + "_scale").index_select(0, rows)
+            packed = decode_blocks(packed, scale).to(dtype)
+        return packed
 
     def forward(self, x, ids, weights):
         # Limit the temporary gather to 16 tokens regardless of prompt length.
@@ -46,9 +96,14 @@ class Experts(nn.Module):
         ):
             rows = indices.flatten()
             tokens = chunk.repeat_interleave(ids.size(1), 0)
-            packed = self.gate_up_proj.index_select(0, rows)
+            packed = self.select("gate_up", rows, x.dtype)
             gate, up = torch.bmm(packed, tokens.unsqueeze(-1)).chunk(2, 1)
-            out = torch.bmm(self.down_proj.index_select(0, rows), F.silu(gate) * up)
+            down = self.select("down", rows, x.dtype)
+            hidden = F.silu(gate) * up
+            if self.fp8:
+                out = torch.bmm(hidden.transpose(1, 2), down)
+            else:
+                out = torch.bmm(down, hidden)
             outputs.append(
                 (out.reshape(*indices.shape, -1) * scores.unsqueeze(-1)).sum(1)
             )
@@ -108,6 +163,18 @@ class PLE(nn.Module):
         self.ple_embedding = nn.ModuleDict(
             {"ngram_embedding": nn.Embedding(self.rows, p // self.layout.num_heads)}
         )
+        self.fp8 = stores_fp8(c)
+        if self.fp8:
+            # Keep the raw E4M3 codes. The loader fills the scale shared by the whole table.
+            table = self.ple_embedding.ngram_embedding
+            table.weight = nn.Parameter(
+                torch.empty(table.weight.shape, dtype=torch.uint8), requires_grad=False
+            )
+            self.register_buffer(
+                "ngram_scale",
+                torch.full((1,), torch.nan, dtype=torch.bfloat16),
+                persistent=False,
+            )
         self.key_proj, self.value_proj = linear(p, n * h), linear(p, h)
         self.norm_key, self.norm_query, self.norm_conv = (
             Norm(c, h, n) for _ in range(3)
@@ -134,6 +201,16 @@ class PLE(nn.Module):
             else:
                 self.static[name] = value
 
+    def lookup(self, ids, rank, dtype):
+        """Rows owned by this rank and zeros elsewhere. Summing over ranks gives the full lookup."""
+        local = ids - rank * self.rows
+        mine = (local >= 0) & (local < self.rows)
+        rows = self.ple_embedding.ngram_embedding(torch.where(mine, local, 0))
+        if self.fp8:
+            # Decode only the gathered rows, rounding once to match a BF16 table.
+            rows = (decode_e4m3(rows) * self.ngram_scale.float()).bfloat16().to(dtype)
+        return (rows * mine.unsqueeze(-1)).flatten(1)
+
     def forward(self, x, tokens, history, context, count, rank):
         constants = DeviceNGramConsts(
             **self.static,
@@ -146,10 +223,7 @@ class PLE(nn.Module):
         )
         windows = windows_from_context(constants, context[None], tokens[None])
         ids = ngram_ids_from_windows(constants, windows).long()
-        local = ids - rank * self.rows
-        mine = (local >= 0) & (local < self.rows)
-        rows = self.ple_embedding.ngram_embedding(torch.where(mine, local, 0))
-        emb = reduce_shards(self.group, (rows * mine.unsqueeze(-1)).flatten(1))
+        emb = reduce_shards(self.group, self.lookup(ids, rank, x.dtype))
         k = self.norm_key(self.key_proj(emb))
         score = (k * self.norm_query(x)).reshape(len(x), -1, self.h).sum(
             -1

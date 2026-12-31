@@ -6,6 +6,7 @@ import copy
 import torch
 
 from sglang_neuron import sampling, sglang_tree
+from sglang_neuron.backend import envs, stack
 from sglang_neuron.mem_cache.state_pool import NeuronStatePool
 from sglang_neuron.mem_cache.state_spec import gdn_spec
 from sglang_neuron.models.host import ModelHost
@@ -16,7 +17,9 @@ from sglang_neuron.models.transformer.config import (
 )
 from sglang_neuron.parallel.groups import get_neuron_attn_tp_group
 
+from .checkpoint_format import check_fp8_target, expert_compiler_args
 from .graph import Graph
+from .model import stores_fp8
 
 
 class Qwen4MoeForConditionalGeneration(ModelHost):
@@ -38,7 +41,9 @@ class Qwen4MoeForConditionalGeneration(ModelHost):
         if getattr(config, "quantization_config", None) or getattr(
             text, "quantization_config", None
         ):
-            raise ValueError("Qwen4 requires an unquantized BF16 checkpoint")
+            raise ValueError(
+                "run tools/qwen4/prepare_checkpoint.py before serving Qwen4 with BF16 compute"
+            )
         super().__init__(text, quant_config, prefix, **kwargs)
         self.state_spec = gdn_spec(
             layer_ids=[
@@ -62,6 +67,11 @@ class Qwen4MoeForConditionalGeneration(ModelHost):
 
         check_bf16_launch(config, self.name)
         check_no_expert_parallel(self.name)
+        if stores_fp8(config) and not envs.SGLANG_NEURON_CPU_MODE:
+            target = stack.get_platform_target()
+            config.neuron_fp8_target = check_fp8_target(
+                stack.normalize_target_family(target)
+            )
         self.limit = get_model().context_length
         pc = sglang_tree.parallel_config()
         if (
@@ -82,6 +92,10 @@ class Qwen4MoeForConditionalGeneration(ModelHost):
             raise ValueError(
                 "Qwen4 needs a positive prefill chunk no larger than the context"
             )
+
+    def neuron_compiler_args(self, phase, default_args):
+        args = super().neuron_compiler_args(phase, default_args)
+        return expert_compiler_args(args, self.hf_config)
 
     def configure_kv_cache(self, configurator, *, pre_model_load_memory):
         from .kv_pool import configure_kv_cache
