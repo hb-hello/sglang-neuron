@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Create a text-only view for SGLang 43881a7, which predates the qwen4_moe alias."""
+
+import argparse
+import json
+from pathlib import Path
+
+
+def prepare(source: Path, destination: Path):
+    source = source.resolve(strict=True)
+    config = json.loads((source / "config.json").read_text())
+    text = config["text_config"]
+    if config.get("model_type") != "qwen4_moe" or not text.get("num_experts"):
+        raise ValueError("expected a Qwen4 MoE composite checkpoint")
+    if config.get("quantization_config") or text.get("quantization_config"):
+        raise ValueError("use the BF16 checkpoint")
+    config.update(
+        model_type="qwen4_exp",
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        language_model_only=True,
+    )
+    text["model_type"] = "qwen4_exp_text"
+    if config.get("vision_config"):
+        config["vision_config"]["model_type"] = "qwen4_exp"
+    # Never rewrite the downloaded checkpoint or overwrite an existing view.
+    destination.mkdir(parents=True, exist_ok=False)
+    for item in source.iterdir():
+        if (
+            item.is_file()
+            and item.name != "config.json"
+            and not item.name.startswith(".")
+        ):
+            (destination / item.name).symlink_to(item)
+    (destination / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    prepare(args.source, args.destination)
