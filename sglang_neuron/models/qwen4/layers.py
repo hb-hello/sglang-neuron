@@ -160,9 +160,16 @@ class Attention(nn.Module):
         values = values.index_copy(0, slots, v)
         repeat = c.num_attention_heads // c.num_key_value_heads
         scores = q.transpose(0, 1) @ keys.repeat_interleave(repeat, 1).permute(1, 2, 0)
-        mask = torch.arange(len(keys), device=x.device) > positions[:, None]
+        rows = torch.arange(len(keys), device=x.device)
+        mask = rows > positions[:, None]
+        # Zero probabilities still multiply stale NaNs. Only the contiguous prefix
+        # through this step's last real token can contribute, never scratch rows.
+        visible = rows < positions[0] + count
+        active_values = torch.where(visible[:, None, None], values, 0)
         probs = (scores.float() / d**0.5).masked_fill(mask, -torch.inf).softmax(-1)
-        out = probs.to(x.dtype) @ values.repeat_interleave(repeat, 1).transpose(0, 1)
+        out = probs.to(x.dtype) @ active_values.repeat_interleave(repeat, 1).transpose(
+            0, 1
+        )
         return (
             self.o_proj((out.transpose(0, 1) * gate.sigmoid()).flatten(1)),
             keys,

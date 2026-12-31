@@ -4,41 +4,7 @@ import torch
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 
 from sglang_neuron.models.qwen4.model import Qwen4
-
-
-def tiny():
-    c = Qwen4MoeTextConfig(
-        vocab_size=512,
-        hidden_size=32,
-        num_hidden_layers=4,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-        linear_key_head_dim=8,
-        linear_value_head_dim=8,
-        linear_num_key_heads=2,
-        linear_num_value_heads=4,
-        moe_intermediate_size=16,
-        shared_expert_intermediate_size=16,
-        num_experts=8,
-        num_experts_per_tok=2,
-        hc_lowrank=8,
-        ple_layer_ids=[2],
-        heads_per_ngram=2,
-        ngram_vocab_size_base=307,
-        eos_token_id=2,
-        output_gate_type="sigmoid",
-        indexer_head_dim=8,
-        rope_parameters={
-            "rope_type": "default",
-            "rope_theta": 10000000.0,
-            "partial_rotary_factor": 0.5,
-            "mrope_section": [1, 1, 0],
-        },
-    )
-    c._attn_implementation = "eager"
-    c._experts_implementation = "eager"
-    return c
+from tools.qwen4.cpu_fixture import checkpoint, tiny
 
 
 def pair(dtype=torch.float32):
@@ -63,36 +29,6 @@ def test_logits(dtype):
     )
     tol = 2e-5 if dtype == torch.float32 else 0.01
     torch.testing.assert_close(actual.float(), expected.float(), atol=tol, rtol=tol)
-
-
-def checkpoint(path, ref):
-    from safetensors.torch import save_file
-
-    weights = {}
-    for name, value in ref.state_dict().items():
-        if name.startswith("model."):
-            name = "model.language_model." + name[6:]
-        if name.endswith("ngram_embedding.weight"):
-            for i, part in enumerate(value.chunk(8)):
-                weights[
-                    name.replace(
-                        "ngram_embedding.weight", f"ngram_embedding.shard_{i}.weight"
-                    )
-                ] = part
-        elif ".experts." in name:
-            prefix, projection = name.rsplit(".", 1)
-            for i, expert in enumerate(value):
-                base = f"{prefix}.{i}."
-                if projection == "gate_up_proj":
-                    (
-                        weights[base + "gate_proj.weight"],
-                        weights[base + "up_proj.weight"],
-                    ) = expert.chunk(2)
-                else:
-                    weights[base + "down_proj.weight"] = expert
-        else:
-            weights[name] = value
-    save_file(weights, path / "model.safetensors")
 
 
 @torch.no_grad()
@@ -294,3 +230,22 @@ def test_fused_checkpoint(tmp_path):
     actual = graph(ids, torch.arange(5), {}, torch.tensor([4]), torch.tensor([0]))
     expected = ref(ids[None], use_cache=False).logits[:, -1]
     torch.testing.assert_close(actual.float(), expected.float(), atol=0.01, rtol=0.01)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_unread_kv_nan(dtype):
+    """Poison unused context and scratch entries before padded prefill and decode."""
+    _, model = pair(dtype)
+    clean, dirty = model.initial_state(), model.initial_state()
+    for tokens, positions, valid in [
+        ([8, 2, 11, 0, 0], [0, 1, 2, 2, 2], 3),
+        ([7], [3], 1),
+    ]:
+        keys, values, _ = dirty[1][3]
+        keys[positions[0] :].fill_(torch.nan)
+        values[positions[0] :].fill_(torch.nan)
+        args = torch.tensor(tokens), torch.tensor(positions), torch.tensor(valid)
+        expected, clean = model(*args, clean)
+        actual, dirty = model(*args, dirty)
+        torch.testing.assert_close(actual[:valid], expected[:valid], atol=0, rtol=0)
