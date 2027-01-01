@@ -94,7 +94,6 @@ def build(args, group=None):
         graph = (
             Graph(configuration(args), args.context, args.tp, group).bfloat16().eval()
         )
-        graph.allocate_state()
     return graph
 
 
@@ -107,6 +106,7 @@ def compile_graph(args, report):
 
     from sglang_neuron.backend import stack
     from sglang_neuron.models.qwen4.checkpoint_format import expert_compiler_args
+    from tools.qwen4.pools import allocate
 
     flags = expert_compiler_args(compiler_args(args.phase), configuration(args))
     dist.init_process_group("fake", store=dist.HashStore(), rank=0, world_size=args.tp)
@@ -131,12 +131,27 @@ def compile_graph(args, report):
                     torch.empty_like(t, device=device) if t.is_meta else t.to(device)
                 )
             )
+            allocate(graph, args.slots, args.pages, args.page, device=device)
+
+            def integers(*shape, dtype=torch.long):
+                return torch.empty(shape, dtype=dtype, device=device)
+
+            tokens = args.batch * args.tokens
+            pages = {
+                "block_table_tensor": integers(
+                    args.batch, args.context // args.page, dtype=torch.int32
+                ),
+                "slot_mapping": integers(tokens),
+            }
             inputs = (
-                torch.empty(args.tokens, dtype=torch.int32, device=device),
-                torch.empty(args.tokens, dtype=torch.long, device=device),
-                {},
-                torch.empty(1, dtype=torch.long, device=device),
-                torch.empty(1, dtype=torch.int32, device=device),
+                integers(tokens, dtype=torch.int32),
+                integers(tokens),
+                {"layers.0.self_attn": pages},
+                integers(args.batch),
+                integers(1, dtype=torch.int32),
+                integers(args.batch),
+                # Prefill also writes the chunk's snapshot.
+                integers(args.batch + (args.phase == "prefill")),
             )
             start = time.monotonic()
             compiled = torch.compile(
@@ -179,14 +194,21 @@ def main(phase, argv=None):
     parser.add_argument(
         "--dry-run", action="store_true", help="only check shapes on PyTorch meta"
     )
+    parser.add_argument("--page", type=int, default=128)
+    parser.add_argument("--pages", type=int, default=128, help="KV pool pages")
+    parser.add_argument("--slots", type=int, default=128, help="state pool slots")
     if phase == "prefill":
         parser.add_argument("--tokens", type=int, default=128)
+        parser.set_defaults(batch=1)
     else:
+        parser.add_argument("--batch", type=int, default=8)
         parser.set_defaults(tokens=1)
     args = parser.parse_args(argv)
     args.phase = phase
     if args.tp < 1 or not 1 <= args.tokens <= args.context <= 2048:
         parser.error("require positive TP and 1 <= tokens <= context <= 2048")
+    if args.context % args.page or args.batch < 1:
+        parser.error("require a context of whole pages and a positive batch")
     sys.path.insert(0, str(ROOT))
     args.cache_root = args.cache_root.resolve()
     report = {
@@ -196,6 +218,7 @@ def main(phase, argv=None):
         "tp": args.tp,
         "context": args.context,
         "tokens": args.tokens,
+        "batch": args.batch,
         "dry_run": args.dry_run,
     }
     try:

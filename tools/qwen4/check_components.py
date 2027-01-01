@@ -56,8 +56,9 @@ def check_attention(s, c, gdn, tp):
     for label, inputs in (("varied", x), ("repeat", x[:1].expand_as(x))):
         if gdn:
             expected = reference(inputs[None])[0]
-            a = torch.zeros(c.linear_conv_kernel_dim - 1, layer.conv1d.in_channels)
+            a = torch.zeros(1, c.linear_conv_kernel_dim - 1, layer.conv1d.in_channels)
             b = torch.zeros(
+                1,
                 layer.c.linear_num_value_heads,
                 c.linear_key_head_dim,
                 c.linear_value_head_dim,
@@ -69,13 +70,13 @@ def check_attention(s, c, gdn, tp):
             expected = reference(
                 inputs[None], rotary(inputs, positions[None]), attention_mask=mask
             )[0][0]
-            a = torch.zeros(2 * len(inputs), layer.c.num_key_value_heads, c.head_dim)
+            a = torch.zeros(2, layer.c.num_key_value_heads, len(inputs), c.head_dim)
             b = torch.zeros_like(a)
         # Split inside a chunk, then exercise single-token decode with the saved state.
         for stops in ((129,), (63, 128, 129)):
             summed = torch.zeros_like(expected)
             for part in modules:
-                state = (a, b)
+                state = (a.clone(), b.clone())
                 start = 0
                 for end in stops:
                     sl = slice(start, end)
@@ -84,8 +85,11 @@ def check_attention(s, c, gdn, tp):
                         if gdn
                         else (positions[sl], angles[sl].cos(), angles[sl].sin())
                     )
+                    count = torch.tensor([end - start])
+                    # One page holds the whole sequence, after the reserved page.
+                    pages = (torch.ones(1, 1).long(), len(inputs) + positions[sl])
                     output, *state = part(
-                        inputs[sl], *args, *state, torch.tensor(end - start)
+                        inputs[sl], *args, *state, count, *(() if gdn else (pages,))
                     )
                     summed[sl] += output
                     start = end

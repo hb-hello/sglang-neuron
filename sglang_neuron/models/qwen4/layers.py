@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Batch-one token-major [T, hidden] operations. State has a fixed shape across steps."""
+"""Token-major [N, hidden] operations, where N covers equal-length rows of a batch.
+
+Recurrent state and token counts have a leading batch dimension. State has a fixed shape across steps."""
 
 import torch
 import torch.nn.functional as F
@@ -76,11 +78,23 @@ class Mixer(nn.Module):
         return mixed, 2 * (self.block_inject_weight(x) / self.n).sigmoid()
 
 
+def last(seq, length, count):
+    """The ``length`` entries before each row's next token. ``seq`` is the history followed by ``count`` real tokens
+    and any padding."""
+    batch, width = seq.shape[:2]
+    offsets = torch.arange(batch, device=seq.device)[:, None] * width + count[:, None]
+    rows = offsets + torch.arange(length, device=seq.device)
+    return (
+        seq.flatten(0, 1).index_select(0, rows.flatten()).unflatten(0, (batch, length))
+    )
+
+
 def convolve(conv, x, history, count):
     # Save the tail at the last real token, even when a prefill bucket is padded.
-    seq = torch.cat((history, x))
-    tail = seq.index_select(0, count + torch.arange(len(history), device=x.device))
-    return F.silu(conv(seq.T.unsqueeze(0)).squeeze(0).T), tail
+    batch, length, width = history.shape
+    seq = torch.cat((history, x.reshape(batch, -1, width)), 1)
+    out = conv(seq.transpose(1, 2)).transpose(1, 2).flatten(0, 1)
+    return F.silu(out), last(seq, length, count)
 
 
 def _inverse_unit_lower(lower):
@@ -148,18 +162,27 @@ class DeltaNet(nn.Module):
         self.out_proj = linear(self.v, h)
 
     def forward(self, x, history, state, count):
-        c = self.c
+        c, batch = self.c, len(history)
         y, history = convolve(self.conv1d, self.in_proj_qkv(x), history, count)
         q, k, v = y.split((self.k, self.k, self.v), -1)
+
+        def split(t, *dim):
+            """[N, heads * dim] to [batch * heads, tokens, dim], the delta rule's independent sequences."""
+            t = t.reshape(batch, len(x) // batch, -1, *dim).transpose(1, 2)
+            return t.flatten(0, 1)
 
         def heads(t):
             t = t.float().reshape(len(x), -1, c.linear_key_head_dim)
             t = t * torch.rsqrt(t.square().sum(-1, keepdim=True) + 1e-6)
-            return t.transpose(0, 1).repeat_interleave(
-                c.linear_num_value_heads // c.linear_num_key_heads, 0
+            return split(
+                t.repeat_interleave(
+                    c.linear_num_value_heads // c.linear_num_key_heads, 1
+                ),
+                c.linear_key_head_dim,
             )
 
-        valid = torch.arange(len(x), device=x.device) < count
+        tokens = torch.arange(len(x) // batch, device=x.device)
+        valid = (tokens < count[:, None]).flatten()[:, None]
         decay = -self.A_log.float().exp() * F.softplus(
             self.in_proj_a(x).float() + self.dt_bias
         )
@@ -167,14 +190,16 @@ class DeltaNet(nn.Module):
         out, state = delta_rule(
             heads(q) / c.linear_key_head_dim**0.5,
             heads(k),
-            v.float().reshape(len(x), -1, c.linear_value_head_dim).transpose(0, 1),
-            decay.T * valid,
-            beta.T * valid,
-            state,
+            split(v.float(), c.linear_value_head_dim),
+            split(decay * valid),
+            split(beta * valid),
+            state.flatten(0, 1),
         )
+        state = state.unflatten(0, (batch, -1))
+        out = out.unflatten(0, (batch, -1)).transpose(1, 2).flatten(0, 1)
         z = self.in_proj_z(x).reshape(len(x), -1, c.linear_value_head_dim).float()
         gate = z.sigmoid() if c.output_gate_type == "sigmoid" else F.silu(z)
-        out = rms(out.transpose(0, 1), c.rms_norm_eps).to(x.dtype) * self.norm.weight
+        out = rms(out, c.rms_norm_eps).to(x.dtype) * self.norm.weight
         return self.out_proj((out * gate).to(x.dtype).flatten(1)), history, state
 
 
@@ -189,8 +214,13 @@ class Attention(nn.Module):
         self.q_norm, self.k_norm = Norm(c, d), Norm(c, d)
         self.o_proj = linear(c.num_attention_heads * d, h)
 
-    def forward(self, x, positions, cos, sin, keys, values, count):
+    def forward(self, x, positions, cos, sin, keys, values, count, pages):
+        """Write this step's rows to the [pages, heads, page, dim] pools, then attend over each request's pages.
+
+        ``pages`` is the [batch, context pages] page table and the pool slot of each token."""
         c, d = self.c, self.c.head_dim
+        table, slots = pages
+        batch, heads, page = len(table), c.num_key_value_heads, keys.size(2)
 
         def rotate(t):
             a, b, rest = t.split((cos.size(-1), cos.size(-1), d - 2 * cos.size(-1)), -1)
@@ -200,26 +230,31 @@ class Attention(nn.Module):
         q = rotate(self.q_norm(q))
         k = rotate(self.k_norm(self.k_proj(x).reshape(len(x), -1, d)))
         v = self.v_proj(x).reshape_as(k)
-        # Unique scratch rows absorb padded writes (positions in a padded input may repeat).
-        offsets = torch.arange(len(x), device=x.device)
-        limit = keys.size(0) // 2
-        slots = torch.where(offsets < count, positions, limit + offsets)
-        keys = keys.index_copy(0, slots, k)
-        values = values.index_copy(0, slots, v)
-        repeat = c.num_attention_heads // c.num_key_value_heads
-        scores = q.transpose(0, 1) @ keys.repeat_interleave(repeat, 1).permute(1, 2, 0)
-        rows = torch.arange(len(keys), device=x.device)
-        mask = rows > positions[:, None]
+        # Padded tokens name the reserved page 0, which no request reads.
+        written = slots[:, None]
+        if heads > 1:
+            offset = written % page
+            written = (written - offset) * heads + offset
+            written = written + torch.arange(heads, device=x.device) * page
+        for pool, rows in ((keys, k), (values, v)):
+            pool.view(-1, d).index_copy_(0, written.flatten(), rows.reshape(-1, d))
+
+        def read(pool):
+            """[batch, query heads, context, dim]"""
+            t = pool.index_select(0, table.flatten()).unflatten(0, (batch, -1))
+            t = t.transpose(1, 2).flatten(2, 3)
+            return t.repeat_interleave(c.num_attention_heads // heads, 1)
+
+        scores = q.unflatten(0, (batch, -1)).transpose(1, 2) @ read(keys).mT
+        rows = torch.arange(table.size(1) * page, device=x.device)
+        positions = positions.view(batch, -1, 1)
+        mask = rows > positions
         # Zero probabilities still multiply stale NaNs. Only the contiguous prefix
-        # through this step's last real token can contribute, never scratch rows.
-        visible = rows < positions[0] + count
-        active_values = torch.where(visible[:, None, None], values, 0)
-        probs = (scores.float() / d**0.5).masked_fill(mask, -torch.inf).softmax(-1)
-        out = probs.to(x.dtype) @ active_values.repeat_interleave(repeat, 1).transpose(
-            0, 1
+        # through this step's last real token can contribute, never unassigned pages.
+        visible = rows < positions[:, 0] + count[:, None]
+        active_values = torch.where(visible[:, None, :, None], read(values), 0)
+        probs = (
+            (scores.float() / d**0.5).masked_fill(mask[:, None], -torch.inf).softmax(-1)
         )
-        return (
-            self.o_proj((out.transpose(0, 1) * gate.sigmoid()).flatten(1)),
-            keys,
-            values,
-        )
+        out = (probs.to(x.dtype) @ active_values).transpose(1, 2).flatten(0, 1)
+        return self.o_proj((out * gate.sigmoid()).flatten(1)), keys, values

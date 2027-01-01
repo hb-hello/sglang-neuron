@@ -110,16 +110,16 @@ def check_ple(snapshot):
     expected_ids = table.ids.pop()
     if snapshot.precision == "fp8":
         candidate.ngram_scale = table.reload_fp8()
-    tail = torch.zeros((c.ple_conv_kernel_size - 1) * c.ngram_size, x.shape[1])
-    context = tokens.new_full((c.ngram_size - 1,), c.eos_token_id)
+    tail = torch.zeros(1, (c.ple_conv_kernel_size - 1) * c.ngram_size, x.shape[1])
+    context = tokens.new_full((1, c.ngram_size - 1), c.eos_token_id)
     outputs = []
     for start, end in ((0, 2), (2, 5), (5, 6)):
         ids = tokens[start:end]
         out, tail = candidate(
-            x[start:end], ids, tail, context, torch.tensor(len(ids)), 0
+            x[start:end], ids, tail, context, torch.tensor([len(ids)]), 0
         )
         outputs.append(out)
-        context = torch.cat((context, ids))[-len(context) :]
+        context = torch.cat((context, ids[None]), 1)[:, 1 - c.ngram_size :]
     torch.testing.assert_close(torch.cat(table.ids), expected_ids, rtol=0, atol=0)
     compare(f"PLE, {len(table.values)} unique rows", torch.cat(outputs), expected)
 

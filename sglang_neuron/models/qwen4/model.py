@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4 text graph with one resident sequence. The serving adapter resets state at position zero."""
+"""Qwen4 text model over paged KV and explicit recurrent state. graph.py binds both to SGLang's pools."""
 
 import copy
 
@@ -16,6 +16,7 @@ from .layers import (
     convolve,
     decode_blocks,
     decode_e4m3,
+    last,
     linear,
 )
 from .ngram import build_ngram_layout
@@ -221,7 +222,9 @@ class PLE(nn.Module):
                 for k in self.dynamic
             },
         )
-        windows = windows_from_context(constants, context[None], tokens[None])
+        windows = windows_from_context(
+            constants, context, tokens.view(len(context), -1)
+        )
         ids = ngram_ids_from_windows(constants, windows).long()
         emb = reduce_shards(self.group, self.lookup(ids, rank, x.dtype))
         k = self.norm_key(self.key_proj(emb))
@@ -257,13 +260,15 @@ class Layer(nn.Module):
         else:
             self.self_attn = Attention(c)
 
-    def forward(self, streams, tokens, pos, cos, sin, count, rank, context, state):
+    def forward(
+        self, streams, tokens, pos, cos, sin, count, rank, context, state, pages=None
+    ):
         a, b, ple = state
         if self.ple is not None:
             streams, ple = self.ple(streams, tokens, ple, context, count, rank)
         x, weight = self.attn_hyper_connection(streams)
         if self.linear_attn is None:
-            x, a, b = self.self_attn(x, pos, cos, sin, a, b, count)
+            x, a, b = self.self_attn(x, pos, cos, sin, a, b, count, pages)
         else:
             x, a, b = self.linear_attn(x, a, b, count)
         x = reduce_shards(self.group, x)
@@ -331,48 +336,13 @@ class Qwen4(nn.Module):
         self.hyper_connection_mixer = Mixer(c, final=True)
         self.lm_head = linear(c.hidden_size, c.vocab_size // tp)
 
-    def initial_state(self):
-        c, w = self.config, self.embed_tokens.weight
-        states = []
-        for layer in self.layers:
-            if layer.linear_attn is None:
-                shape = (
-                    2 * self.limit,
-                    layer.self_attn.c.num_key_value_heads,
-                    c.head_dim,
-                )
-                a, b = w.new_zeros(shape), w.new_zeros(shape)
-            else:
-                a = w.new_zeros(
-                    c.linear_conv_kernel_dim - 1, layer.linear_attn.conv1d.in_channels
-                )
-                b = w.new_zeros(
-                    c.linear_num_value_heads // self.tp,
-                    c.linear_key_head_dim,
-                    c.linear_value_head_dim,
-                    dtype=torch.float32,
-                )
-            ple = (
-                None
-                if layer.ple is None
-                else w.new_zeros(
-                    (c.ple_conv_kernel_size - 1) * c.ngram_size,
-                    c.hc_count * c.hidden_size,
-                )
-            )
-            states.append((a, b, ple))
-        eos = c.eos_token_id
-        context = w.new_full(
-            (c.ngram_size - 1,),
-            eos[0] if isinstance(eos, list) else eos,
-            dtype=torch.int32,
-        )
-        return context, states
+    def forward(self, tokens, positions, count, state, pages, rank=0, sample=None):
+        """One contiguous step of each request, flattened. count excludes each request's right padding.
 
-    def forward(self, tokens, positions, count, state, rank=0, sample=None):
-        """One contiguous step. count excludes right padding. Return logits and the new state."""
-        if tokens.ndim != 1 or len(tokens) > self.limit:
-            raise ValueError("expected a single sequence within the context limit")
+        Return logits and the new state. Attention writes its KV pages in place.
+        """
+        if tokens.ndim != 1 or len(tokens) > self.limit * len(count):
+            raise ValueError("expected flat sequences within the context limit")
         tokens, positions = tokens.int(), positions.long()
         context, states = state
         x = self.embed_tokens(tokens).repeat(1, self.config.hc_count)
@@ -384,12 +354,22 @@ class Qwen4(nn.Module):
         new = []
         for layer, previous in zip(self.layers, states):
             x, updated = layer(
-                x, tokens, positions, cos, sin, count, rank, context, previous
+                x,
+                tokens,
+                positions,
+                cos,
+                sin,
+                count,
+                rank,
+                context,
+                previous,
+                pages,
             )
             new.append(updated)
-        context = torch.cat((context, tokens)).index_select(
-            0, count + torch.arange(len(context), device=x.device)
-        )
+        if context is not None:
+            batch, length = context.shape
+            context = torch.cat((context, tokens.view(batch, -1)), 1)
+            context = last(context, length, count)
         if sample is not None:
             x = x.index_select(0, sample)
         return self.lm_head(self.hyper_connection_mixer(x)), (context, new)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Experimental Qwen4 MoE host for SGLang-Neuron. Text only, BF16, greedy, one request."""
+"""Experimental Qwen4 MoE host for SGLang-Neuron. Text only, BF16, greedy."""
 
 import copy
 
@@ -7,8 +7,6 @@ import torch
 
 from sglang_neuron import sampling, sglang_tree
 from sglang_neuron.backend import envs, stack
-from sglang_neuron.mem_cache.state_pool import NeuronStatePool
-from sglang_neuron.mem_cache.state_spec import gdn_spec
 from sglang_neuron.models.host import ModelHost
 from sglang_neuron.models.phase import model_phase
 from sglang_neuron.models.transformer.config import (
@@ -20,6 +18,8 @@ from sglang_neuron.parallel.groups import get_neuron_attn_tp_group
 from .checkpoint_format import check_fp8_target, expert_compiler_args
 from .graph import Graph
 from .model import stores_fp8
+from .state import state_spec
+from .state_pool import state_pool_class
 
 
 class Qwen4MoeForConditionalGeneration(ModelHost):
@@ -45,22 +45,14 @@ class Qwen4MoeForConditionalGeneration(ModelHost):
                 "run tools/qwen4/prepare_checkpoint.py before serving Qwen4 with BF16 compute"
             )
         super().__init__(text, quant_config, prefix, **kwargs)
-        self.state_spec = gdn_spec(
-            layer_ids=[
-                i
-                for i, kind in enumerate(text.layer_types)
-                if kind == "linear_attention"
-            ],
-            tp_size=self.tp_size,
-            num_k_heads=text.linear_num_key_heads,
-            num_v_heads=text.linear_num_value_heads,
-            head_k_dim=text.linear_key_head_dim,
-            head_v_dim=text.linear_value_head_dim,
-            conv_kernel=text.linear_conv_kernel_dim,
-        )
-        # SGLang's request allocator requires a matching hybrid pool. With no prefix reuse
-        # the live sequence stays in the graph buffers for its entire lifetime.
-        self.state_pool_class = NeuronStatePool.bind(self.state_spec)
+        self.state_spec = state_spec(text, self.tp_size)
+        self.state_pool_class = state_pool_class(text, self.tp_size)
+
+    @property
+    def runtime_class(self):
+        from .runtime import Qwen4Runtime
+
+        return Qwen4Runtime
 
     def check_launch(self, config):
         from sglang.srt.runtime_context import get_memory, get_model, get_schedule
@@ -75,22 +67,22 @@ class Qwen4MoeForConditionalGeneration(ModelHost):
         self.limit = get_model().context_length
         pc = sglang_tree.parallel_config()
         if (
-            get_schedule().max_running_requests != 1
-            or not get_memory().disable_radix_cache
+            get_memory().enable_hierarchical_cache
             or model_phase() != "all"
             or pc.pp_size != 1
             or sglang_tree.attention_dp_size(pc) != 1
             or sampling.sampler_mode() != "greedy"
         ):
             raise ValueError(
-                "Qwen4 requires one request, disabled radix cache, aggregated serving, TP only and greedy"
+                "Qwen4 requires aggregated serving, TP only, greedy sampling and no hierarchical cache"
             )
         if not self.limit or not 0 < self.limit <= 2048:
             raise ValueError("set --context-length to at most 2048")
-
-        if not 0 < int(get_schedule().chunked_prefill_size or 0) <= self.limit:
+        # The state pool checks the chunk against SGLang's recurrent cache chunk when it has a radix tree.
+        chunk, page = get_schedule().chunked_prefill_size, get_schedule().page_size
+        if not 0 < int(chunk or 0) <= self.limit or chunk % page:
             raise ValueError(
-                "Qwen4 needs a positive prefill chunk no larger than the context"
+                f"Qwen4 needs a prefill chunk of whole {page}-token KV pages, no larger than the context"
             )
 
     def neuron_compiler_args(self, phase, default_args):
@@ -101,8 +93,22 @@ class Qwen4MoeForConditionalGeneration(ModelHost):
         from .kv_pool import configure_kv_cache
 
         return configure_kv_cache(
-            configurator, pre_model_load_memory=pre_model_load_memory
+            configurator, self.hf_config, pre_model_load_memory=pre_model_load_memory
         )
+
+    def bind_kv_cache(self, pool):
+        from sglang_neuron.backend import executor_cache
+
+        # SGLang's hybrid pool addresses attention layers by their global IDs.
+        attention = [
+            i for i, layer in enumerate(self.model_graph.layers) if layer.self_attn
+        ]
+        caches = {
+            spec.name: pool.get_kv_buffer(i)
+            for i, spec in zip(attention, self.kv_spec.layers, strict=True)
+        }
+        self.model_graph.bind_pools(caches, pool.mamba_pool.tensors)
+        executor_cache.invalidate()
 
     def build_graph(self, phase, config):
         # Use one module so the two compiled shapes bind the same state and weights.

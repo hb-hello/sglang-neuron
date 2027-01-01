@@ -204,3 +204,75 @@ def test_compiler_config_drift():
     text["rope_parameters"]["rope_theta"] *= 2
     with pytest.raises(ValueError, match="rope_parameters"):
         validate_config(s)
+
+
+def test_checkpoint_view(tmp_path):
+    from sglang_neuron.models.catalog import model_spec
+    from tools.qwen4.prepare_checkpoint import prepare
+
+    source, view = tmp_path / "source", tmp_path / "view"
+    source.mkdir()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "num_experts": 256,
+            "ple_layer_ids": [2],
+            "indexer_n_heads": 4,
+            "indexer_budget": 2048,
+        },
+        "vision_config": {"model_type": "qwen4_moe"},
+    }
+    (source / "config.json").write_text(json.dumps(config))
+    (source / "model.safetensors").touch()
+    prepare(source, view)
+    assert (view / "model.safetensors").samefile(source / "model.safetensors")
+    assert json.loads((source / "config.json").read_text()) == config
+    result = json.loads((view / "config.json").read_text())
+    assert (
+        result["language_model_only"]
+        and result["text_config"]["model_type"] == "qwen4_exp_text"
+    )
+    text = result["text_config"]
+    assert text["neuron_ple_layer_ids"] == [2] and "ple_layer_ids" not in text
+    assert not any(key.startswith("indexer_") for key in text)
+    assert text["neuron_indexer_n_heads"] == 4 and text["neuron_indexer_budget"] == 2048
+    for path in (source, view):
+        assert (
+            model_spec(SimpleNamespace(model_path=path))[1].package
+            == "sglang_neuron.models.qwen4"
+        )
+    with pytest.raises(FileExistsError):
+        prepare(source, view)
+
+
+@torch.no_grad()
+def test_fused_checkpoint(tmp_path):
+    from safetensors.torch import save_file
+
+    from sglang_neuron.models.qwen4.graph import Graph
+    from tools.qwen4.cpu_fixture import Requests, pair
+
+    ref, _ = pair(torch.bfloat16)
+    path = tmp_path / "model.safetensors"
+    save_file(ref.state_dict(), path)
+    with torch.device("meta"):
+        graph = Graph(ref.config, 128).bfloat16()
+    graph.load_weights(tmp_path, torch.device("cpu"))
+    ids = torch.tensor([9, 301, 12, 2, 387])
+    actual = Requests(graph).prefill(ids.tolist(), 0, [1], 1)
+    expected = ref(ids[None], use_cache=False).logits[0, -1]
+    torch.testing.assert_close(actual.float(), expected.float(), atol=0.01, rtol=0.01)
+
+
+def test_refuse_incomplete_fp8_config(tmp_path):
+    from tools.qwen4.prepare_checkpoint import prepare
+
+    config = {
+        "model_type": "qwen4_moe",
+        "text_config": {"num_experts": 256},
+        "quantization_config": {"quant_method": "fp8"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="BF16"):
+        prepare(tmp_path, tmp_path / "view")

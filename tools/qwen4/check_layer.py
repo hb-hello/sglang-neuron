@@ -168,9 +168,11 @@ def check_layer(snapshot):
     baseline, actual = capture(reference), capture(layer)
     expected = reference(streams[None], position_embeddings=None)[0]
     state = (
-        torch.zeros(c.linear_conv_kernel_dim - 1, layer.linear_attn.conv1d.in_channels),
         torch.zeros(
-            c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim
+            1, c.linear_conv_kernel_dim - 1, layer.linear_attn.conv1d.in_channels
+        ),
+        torch.zeros(
+            1, c.linear_num_value_heads, c.linear_key_head_dim, c.linear_value_head_dim
         ),
         None,
     )
@@ -182,7 +184,7 @@ def check_layer(snapshot):
             torch.arange(start, end),
             None,
             None,
-            torch.tensor(end - start),
+            torch.tensor([end - start]),
             0,
             None,
             state,

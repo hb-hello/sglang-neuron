@@ -451,6 +451,7 @@ def _register() -> None:
 
         HookRegistry.register("sglang.srt.managers.scheduler_components.request_receiver.SchedulerRequestReceiver"
                               "._broadcast_reqs_across_ranks", broadcast_reqs_with_message_queue, HookType.AROUND)
+    from sglang_neuron.backend import envs
     from sglang_neuron.sglang_patches import (abort_rid_match, batch_record_light, detokenizer_sender,
                                               dp_controller_blocking_recv, flush_deadline_markers, mlp_sync_no_pin,
                                               neuron_system_profile)
@@ -461,6 +462,10 @@ def _register() -> None:
     batch_record_light.register(HookRegistry, HookType.REPLACE)
     dp_controller_blocking_recv.register(HookRegistry, HookType.REPLACE)
     mlp_sync_no_pin.register(HookRegistry, HookType.REPLACE)
+    if envs.SGLANG_NEURON_CPU_MODE:
+        from sglang_neuron.sglang_patches import decode_track_no_pin
+
+        decode_track_no_pin.register(HookRegistry, HookType.REPLACE)
     if policy.detokenizer_sender_rank1:
         detokenizer_sender.register(HookRegistry, HookType.AROUND)
     from sglang_neuron import disaggregation
@@ -810,9 +815,13 @@ def _model_kv_pools(original_fn, self, *, pre_model_load_memory):
     result = configure_kv_cache(self, pre_model_load_memory=pre_model_load_memory)
     if not isinstance(result, KVCacheConfigResult):
         raise TypeError(f"{name}.configure_kv_cache returned {type(result).__name__}, not a KVCacheConfigResult")
+    from sglang_neuron.mem_cache.memory_pool import full_attention_pool
+
     pools = tuple(current_platform.get_kv_pool_cls(kind=kind) for kind in ("mha", "mla"))
-    if not isinstance(result.token_to_kv_pool, pools):
-        raise ValueError(f"{name}.configure_kv_cache built a {type(result.token_to_kv_pool).__name__} KV pool; the "
+    # a hybrid linear-attention model's KV pages are in its full-attention pool
+    kv_pool = full_attention_pool(result.token_to_kv_pool)
+    if not isinstance(kv_pool, pools):
+        raise ValueError(f"{name}.configure_kv_cache built a {type(kv_pool).__name__} KV pool; the "
                          f"runtime binds the platform's ({', '.join(cls.__name__ for cls in pools)}), whose buffers "
                          "are in the kernels' block layout")
     allocator = current_platform.get_paged_allocator_cls()

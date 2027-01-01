@@ -50,27 +50,31 @@ def reference(path):
     return cases
 
 
+def generate(url, case):
+    payload = {
+        "input_ids": case["input_ids"],
+        "sampling_params": {
+            "temperature": 0,
+            "max_new_tokens": len(case["output_ids"]),
+            "ignore_eos": True,
+        },
+    }
+    request = urllib.request.Request(
+        url.rstrip("/") + "/generate",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=600) as response:
+        return json.load(response)
+
+
 def compare(url, cases):
     if not cases:
         raise ValueError("no reference cases")
     # Replay the first request after unrelated prompts to catch stale state.
     for i, case in enumerate([*cases, cases[0]]):
         expected = case["output_ids"]
-        payload = {
-            "input_ids": case["input_ids"],
-            "sampling_params": {
-                "temperature": 0,
-                "max_new_tokens": len(expected),
-                "ignore_eos": True,
-            },
-        }
-        request = urllib.request.Request(
-            url.rstrip("/") + "/generate",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(request, timeout=600) as response:
-            actual = json.load(response)["output_ids"]
+        actual = generate(url, case)["output_ids"]
         if actual != expected:
             raise AssertionError(f"request {i} expected {expected}, got {actual}")
         print(f"request {i} matched all {len(expected)} tokens")

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-request graph shared by prefill and decode. No page sharing or request interleaving."""
+"""Graph shared by prefill and decode over SGLang's paged KV and recurrent state slots."""
 
 import torch
 
-from sglang_neuron.mem_cache.kv_cache import KVSpec
+from sglang_neuron.mem_cache.kv_cache import KVSpec, LayerSpec
 
 from .model import Qwen4
 from .weights import Checkpoint
@@ -20,12 +20,22 @@ class Graph(Qwen4):
         ]
 
     def get_kv_spec(self):
-        # The fixed batch-one graph owns its entire window. SGLang still tracks token capacity.
-        return KVSpec(layers=[])
+        return KVSpec(
+            layers=[
+                LayerSpec(name)
+                for name, layer in zip(self.layer_names, self.layers)
+                if layer.self_attn
+            ]
+        )
 
-    def bind_kv_cache(self, kv_caches):
-        if kv_caches:
-            raise ValueError("Qwen4 uses a single contiguous KV window")
+    def bind_pools(self, kv_caches, state):
+        """{layer name: (K, V)} pages and {component: [layers, slots, *shape]} state. Steps update both in place."""
+        for name, (keys, values) in kv_caches.items():
+            attention = self.get_submodule(name)
+            attention.register_buffer("keys", keys, persistent=False)
+            attention.register_buffer("values", values, persistent=False)
+        for name, tensor in state.items():
+            self.register_buffer("state_" + name, tensor, persistent=False)
 
     def load_weights(self, checkpoint_path, device):
         rank = (
@@ -34,43 +44,67 @@ class Graph(Qwen4):
             else 0
         )
         Checkpoint(checkpoint_path).load(self, rank, device)
-        self.allocate_state()
-
-    def allocate_state(self):
-        context, layers = self.initial_state()
-        self.register_buffer("history", context, persistent=False)
-        for layer, (a, b, ple) in zip(self.layers, layers):
-            layer.register_buffer("first", a, persistent=False)
-            layer.register_buffer("second", b, persistent=False)
-            layer.register_buffer("ple_tail", ple, persistent=False)
 
     @torch.no_grad()
-    def forward(self, input_ids, positions, attn_metadata, sampling_positions, rank):
-        if sampling_positions.numel() != 1:
-            raise ValueError("Qwen4 requires one active request")
-        reset = positions[0] == 0
-        c = self.config
-        eos = c.eos_token_id
-        history = torch.where(
-            reset, eos[0] if isinstance(eos, list) else eos, self.history
-        )
-        layers = []
-        for layer in self.layers:
-            a, b, ple = layer.first, layer.second, layer.ple_tail
-            # Attention overwrites each visible row before reading it. Reset recurrent memories explicitly.
-            if layer.linear_attn is not None:
-                a, b = torch.where(reset, 0, a), torch.where(reset, 0, b)
-            if ple is not None:
-                ple = torch.where(reset, 0, ple)
-            layers.append((a, b, ple))
+    def forward(
+        self,
+        input_ids,
+        positions,
+        attn_metadata,
+        sampling_positions,
+        rank,
+        state_reads,
+        state_writes,
+    ):
+        """One request's chunk, or one token for each request of a batch.
+
+        ``state_writes`` holds one slot per request, followed in prefill by the slot for the chunk's snapshot.
+        """
+        pages = next(iter(attn_metadata.values()))
+        table = pages["block_table_tensor"].clamp_min(0).long()
+        batch = len(table)
         sample = sampling_positions.long()
-        logits, (history, updates) = super().forward(
-            input_ids, positions, sample + 1, (history, layers), rank.long(), sample
+        starts = torch.arange(batch, device=sample.device) * (len(input_ids) // batch)
+        count = sample - starts + 1
+
+        c = self.config
+        eos = c.eos_token_id[0] if isinstance(c.eos_token_id, list) else c.eos_token_id
+
+        def load(name):
+            return getattr(self, "state_" + name).index_select(1, state_reads).unbind()
+
+        def store(name, rows):
+            rows = torch.stack(rows).repeat_interleave(len(state_writes) // batch, 1)
+            getattr(self, "state_" + name).index_copy_(1, state_writes, rows)
+
+        gdn = iter(zip(load("conv0"), load("temporal")))
+        ple = iter(load("ple_conv")) if c.ple_layer_ids else None
+        # Stored relative to EOS (state.ple_shapes).
+        context = load("ple_tokens")[0] + eos if c.ple_layer_ids else None
+        layers = [
+            (
+                *(
+                    next(gdn)
+                    if layer.linear_attn
+                    else (layer.self_attn.keys, layer.self_attn.values)
+                ),
+                next(ple) if layer.ple else None,
+            )
+            for layer in self.layers
+        ]
+        logits, (context, layers) = super().forward(
+            input_ids,
+            positions,
+            count,
+            (context, layers),
+            (table, pages["slot_mapping"].long()),
+            rank.long(),
+            sample,
         )
-        self.history.copy_(history)
-        for layer, (a, b, ple) in zip(self.layers, updates):
-            layer.first.copy_(a)
-            layer.second.copy_(b)
-            if ple is not None:
-                layer.ple_tail.copy_(ple)
+        recurrent = [s for layer, s in zip(self.layers, layers) if layer.linear_attn]
+        store("conv0", [a for a, _, _ in recurrent])
+        store("temporal", [b for _, b, _ in recurrent])
+        if c.ple_layer_ids:
+            store("ple_tokens", [context - eos])
+            store("ple_conv", [tail for _, _, tail in layers if tail is not None])
         return logits

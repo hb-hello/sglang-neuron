@@ -12,7 +12,7 @@ import pytest
 from sglang_neuron.models.qwen4.checkpoint_format import expert_compiler_args
 from tools.kernels.qwen4_compile import compiler_args, configuration
 
-KERNELS = Path(__file__).resolve().parents[1] / "kernels"
+KERNELS = Path(__file__).resolve().parents[2] / "kernels"
 
 
 @pytest.mark.parametrize(
